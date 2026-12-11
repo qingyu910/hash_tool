@@ -128,6 +128,9 @@ def main():
         builtin_env = dict(os.environ)
         builtin_env["HASHTOOL_FORCE_BUILTIN"] = "1"
         failures += check_mode(exe, work, "builtin", builtin_env)
+        portable_env = dict(builtin_env)
+        portable_env["HASHTOOL_DISABLE_SHA_NI"] = "1"
+        failures += check_mode(exe, work, "portable", portable_env)
 
         if failures:
             sys.exit(1)

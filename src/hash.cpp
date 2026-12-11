@@ -150,6 +150,9 @@ std::vector<AlgoDef> ResolveAlgos(const std::vector<std::wstring>& names) {
 
 std::unique_ptr<Hasher> MakeHasher(const AlgoDef& def) {
     if (def.backend == Backend::Xxh) return std::make_unique<XxhHasher>(def.xxhKind);
+    if (def.backend == Backend::Sha1 && CpuHasShaNi()) {
+        return CreateDigestHasher(Backend::Sha1);
+    }
     if (def.preferCng && def.cngAlg && !ForceBuiltin()) {
         if (auto hasher = CreateCngHasher(def.cngAlg)) return hasher;
     }
