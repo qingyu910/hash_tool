@@ -8,11 +8,12 @@
 
 enum class XxhKind { Xxh32, Xxh64, Xxh3_64, Xxh3_128 };
 
+enum class Backend { Xxh, Md5, Sha1, Sha256, Sha384, Sha512, Sm3 };
+
 struct AlgoDef {
     std::wstring name;
     std::wstring label;
-    bool isCng = false;
-    LPCWSTR cngAlg = nullptr;
+    Backend backend = Backend::Xxh;
     XxhKind xxhKind = XxhKind::Xxh64;
     int hexLen = 0;
 };
@@ -29,7 +30,5 @@ protected:
 };
 
 const std::vector<AlgoDef>& AllAlgoDefs();
-bool IsAlgoAvailable(const AlgoDef& def);
-std::vector<AlgoDef> ResolveAlgos(const std::vector<std::wstring>& names,
-                                  std::vector<std::wstring>& unavailable);
+std::vector<AlgoDef> ResolveAlgos(const std::vector<std::wstring>& names);
 std::unique_ptr<Hasher> MakeHasher(const AlgoDef& def);

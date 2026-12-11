@@ -360,15 +360,12 @@ int RunCli(const Config& config, const std::wstring& file) {
         WriteFile(out, line.data(), (DWORD)line.size(), &written, nullptr);
     };
 
-    std::vector<std::wstring> unavailable;
-    std::vector<AlgoDef> algos = ResolveAlgos(config.hashList, unavailable);
+    std::vector<AlgoDef> algos = ResolveAlgos(config.hashList);
 
     std::vector<std::wstring> results;
     std::wstring error;
     uint64_t bytes = 0;
     bool ok = ComputeFile(file, algos, config.bufferKb, results, error, bytes, nullptr, nullptr, 0);
-
-    for (const auto& label : unavailable) emit("# skipped=" + ToUtf8(label) + "\r\n");
 
     if (ok) {
         for (size_t i = 0; i < algos.size() && i < results.size(); ++i) {
@@ -407,8 +404,7 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
 
     WriteDefaultConfigIfMissing(state.iniPath);
 
-    std::vector<std::wstring> unavailable;
-    state.algos = ResolveAlgos(state.config.hashList, unavailable);
+    state.algos = ResolveAlgos(state.config.hashList);
 
     INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_PROGRESS_CLASS};
     InitCommonControlsEx(&icc);
@@ -445,16 +441,6 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
 
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
-
-    if (!unavailable.empty()) {
-        std::wstring listText;
-        for (const auto& item : unavailable) {
-            if (!listText.empty()) listText += L", ";
-            listText += item;
-        }
-        std::wstring text = L"以下算法在当前系统不可用，已跳过: " + listText;
-        MessageBoxW(hwnd, text.c_str(), kWindowTitle, MB_ICONINFORMATION | MB_OK);
-    }
 
     MSG msg = {};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

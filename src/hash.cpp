@@ -1,41 +1,25 @@
 #include "hash.h"
 
-#include <bcrypt.h>
-
 #include <cstdint>
 #include <cstdio>
 
+#include "digest.h"
 #include "xxhash.h"
-
-#ifndef BCRYPT_SM3_ALGORITHM
-#define BCRYPT_SM3_ALGORITHM L"SM3"
-#endif
 
 namespace {
 
 const AlgoDef kDefs[] = {
-    {L"xxh_32", L"XXH-32", false, nullptr, XxhKind::Xxh32, 8},
-    {L"xxh", L"XXH", false, nullptr, XxhKind::Xxh64, 16},
-    {L"xxh3_64", L"XXH3-64", false, nullptr, XxhKind::Xxh3_64, 16},
-    {L"xxh3", L"XXH3", false, nullptr, XxhKind::Xxh3_128, 32},
-    {L"md5", L"MD5", true, BCRYPT_MD5_ALGORITHM, XxhKind::Xxh64, 32},
-    {L"sha1", L"SHA1", true, BCRYPT_SHA1_ALGORITHM, XxhKind::Xxh64, 40},
-    {L"sha256", L"SHA256", true, BCRYPT_SHA256_ALGORITHM, XxhKind::Xxh64, 64},
-    {L"sha384", L"SHA384", true, BCRYPT_SHA384_ALGORITHM, XxhKind::Xxh64, 96},
-    {L"sha512", L"SHA512", true, BCRYPT_SHA512_ALGORITHM, XxhKind::Xxh64, 128},
-    {L"sm3", L"SM3", true, BCRYPT_SM3_ALGORITHM, XxhKind::Xxh64, 64},
+    {L"xxh_32", L"XXH-32", Backend::Xxh, XxhKind::Xxh32, 8},
+    {L"xxh", L"XXH", Backend::Xxh, XxhKind::Xxh64, 16},
+    {L"xxh3_64", L"XXH3-64", Backend::Xxh, XxhKind::Xxh3_64, 16},
+    {L"xxh3", L"XXH3", Backend::Xxh, XxhKind::Xxh3_128, 32},
+    {L"md5", L"MD5", Backend::Md5, XxhKind::Xxh64, 32},
+    {L"sha1", L"SHA1", Backend::Sha1, XxhKind::Xxh64, 40},
+    {L"sha256", L"SHA256", Backend::Sha256, XxhKind::Xxh64, 64},
+    {L"sha384", L"SHA384", Backend::Sha384, XxhKind::Xxh64, 96},
+    {L"sha512", L"SHA512", Backend::Sha512, XxhKind::Xxh64, 128},
+    {L"sm3", L"SM3", Backend::Sm3, XxhKind::Xxh64, 64},
 };
-
-std::wstring HexBytes(const BYTE* data, DWORD len) {
-    static const wchar_t kHex[] = L"0123456789abcdef";
-    std::wstring out;
-    out.reserve((size_t)len * 2);
-    for (DWORD i = 0; i < len; ++i) {
-        out.push_back(kHex[data[i] >> 4]);
-        out.push_back(kHex[data[i] & 0xF]);
-    }
-    return out;
-}
 
 std::wstring HexU64(uint64_t value) {
     static const wchar_t kHex[] = L"0123456789abcdef";
@@ -46,57 +30,6 @@ std::wstring HexU64(uint64_t value) {
     }
     return std::wstring(buf, buf + 16);
 }
-
-class CngHasher final : public Hasher {
-public:
-    explicit CngHasher(LPCWSTR alg) {
-        if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&alg_, alg, nullptr, 0))) {
-            error_ = L"BCryptOpenAlgorithmProvider failed";
-            return;
-        }
-        DWORD cb = 0;
-        DWORD objLen = 0;
-        BCryptGetProperty(alg_, BCRYPT_OBJECT_LENGTH, (PUCHAR)&objLen, sizeof(objLen), &cb, 0);
-        BCryptGetProperty(alg_, BCRYPT_HASH_LENGTH, (PUCHAR)&digestLen_, sizeof(digestLen_), &cb, 0);
-        obj_.resize(objLen);
-        if (!BCRYPT_SUCCESS(BCryptCreateHash(alg_, &hash_, obj_.data(), objLen, nullptr, 0, 0))) {
-            error_ = L"BCryptCreateHash failed";
-            return;
-        }
-    }
-
-    ~CngHasher() override {
-        if (hash_) BCryptDestroyHash(hash_);
-        if (alg_) BCryptCloseAlgorithmProvider(alg_, 0);
-    }
-
-    bool Update(const void* data, size_t len) override {
-        if (!hash_ || digestLen_ == 0) return false;
-        if (len == 0) return true;
-        if (!BCRYPT_SUCCESS(BCryptHashData(hash_, (PUCHAR)data, (ULONG)len, 0))) {
-            error_ = L"BCryptHashData failed";
-            return false;
-        }
-        return true;
-    }
-
-    bool Finish(std::wstring& outHex) override {
-        if (!hash_ || digestLen_ == 0) return false;
-        std::vector<BYTE> digest(digestLen_);
-        if (!BCRYPT_SUCCESS(BCryptFinishHash(hash_, digest.data(), digestLen_, 0))) {
-            error_ = L"BCryptFinishHash failed";
-            return false;
-        }
-        outHex = HexBytes(digest.data(), digestLen_);
-        return true;
-    }
-
-private:
-    BCRYPT_ALG_HANDLE alg_ = nullptr;
-    BCRYPT_HASH_HANDLE hash_ = nullptr;
-    std::vector<BYTE> obj_;
-    DWORD digestLen_ = 0;
-};
 
 class XxhHasher final : public Hasher {
 public:
@@ -176,19 +109,7 @@ const std::vector<AlgoDef>& AllAlgoDefs() {
     return defs;
 }
 
-bool IsAlgoAvailable(const AlgoDef& def) {
-    if (!def.isCng) return true;
-    BCRYPT_ALG_HANDLE h = nullptr;
-    NTSTATUS status = BCryptOpenAlgorithmProvider(&h, def.cngAlg, nullptr, 0);
-    if (BCRYPT_SUCCESS(status)) {
-        BCryptCloseAlgorithmProvider(h, 0);
-        return true;
-    }
-    return false;
-}
-
-std::vector<AlgoDef> ResolveAlgos(const std::vector<std::wstring>& names,
-                                  std::vector<std::wstring>& unavailable) {
+std::vector<AlgoDef> ResolveAlgos(const std::vector<std::wstring>& names) {
     std::vector<AlgoDef> out;
     for (const auto& name : names) {
         std::wstring canonical = name;
@@ -212,17 +133,12 @@ std::vector<AlgoDef> ResolveAlgos(const std::vector<std::wstring>& names,
             }
         }
         if (dup) continue;
-
-        if (!IsAlgoAvailable(*def)) {
-            unavailable.push_back(def->label);
-            continue;
-        }
         out.push_back(*def);
     }
     return out;
 }
 
 std::unique_ptr<Hasher> MakeHasher(const AlgoDef& def) {
-    if (def.isCng) return std::make_unique<CngHasher>(def.cngAlg);
-    return std::make_unique<XxhHasher>(def.xxhKind);
+    if (def.backend == Backend::Xxh) return std::make_unique<XxhHasher>(def.xxhKind);
+    return CreateDigestHasher(def.backend);
 }

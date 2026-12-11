@@ -29,64 +29,95 @@ CASES = [
     ("sm3", "SM3", lambda: hashlib.new("sm3")),
 ]
 
+BOUNDARY_SIZES = [0, 1, 55, 56, 57, 63, 64, 65, 111, 112, 119, 120, 127, 128, 129,
+                  1000, 4097, 65536]
+
+
+def write_ini(work):
+    with open(os.path.join(work, "hash_tool.ini"), "w", encoding="ascii") as f:
+        f.write("[ui]\ntopmost=0\nbuffer_kb=1024\n\n[hash]\nlist=")
+        f.write(",".join(name for name, _, _ in CASES))
+        f.write("\n")
+
+
+def run_exe(exe, sample):
+    proc = subprocess.run([exe, "--cli", sample], capture_output=True)
+    out = proc.stdout.decode("utf-8", errors="replace")
+    got = {}
+    for line in out.splitlines():
+        line = line.rstrip("\r")
+        if not line or line.startswith("#") or "\t" not in line:
+            continue
+        label, value = line.split("\t", 1)
+        got[label] = value
+    return proc.returncode, got, out
+
+
+def expected(data):
+    out = {}
+    for _, label, factory in CASES:
+        hasher = factory()
+        hasher.update(data)
+        out[label] = hasher.hexdigest()
+    return out
+
+
+def compare(got, want, context):
+    failures = 0
+    for label, value in want.items():
+        if got.get(label) != value:
+            failures += 1
+            print(f"FAIL {context} {label}: exe={got.get(label)} py={value}")
+    return failures
+
 
 def main():
+    global CASES
     if not os.path.isfile(EXE):
         sys.exit(f"missing {EXE}, run build.bat first")
+
+    active = []
+    for case in CASES:
+        try:
+            case[2]()
+        except ValueError:
+            print(f"skip {case[1]} (not available in this Python)")
+            continue
+        active.append(case)
+    CASES = active
 
     work = tempfile.mkdtemp(prefix="hash_tool_test_")
     try:
         exe = os.path.join(work, "HashTool.exe")
         shutil.copy2(EXE, exe)
-
-        data = os.urandom(8 * 1024 * 1024)
-        sample = os.path.join(work, "sample.bin")
-        with open(sample, "wb") as f:
-            f.write(data)
-
-        with open(os.path.join(work, "hash_tool.ini"), "w", encoding="ascii") as f:
-            f.write("[ui]\ntopmost=0\nbuffer_kb=1024\n\n[hash]\nlist=")
-            f.write(",".join(name for name, _, _ in CASES))
-            f.write("\n")
-
-        proc = subprocess.run([exe, "--cli", sample], capture_output=True)
-        out = proc.stdout.decode("utf-8")
-        got = {}
-        for line in out.splitlines():
-            if line.startswith("#") or "\t" not in line:
-                continue
-            label, value = line.split("\t", 1)
-            got[label.rstrip("\r")] = value.rstrip("\r")
-
-        expected = {}
-        for _, label, factory in CASES:
-            hasher = factory()
-            try:
-                hasher.update(data)
-                expected[label] = hasher.hexdigest()
-            except ValueError:
-                continue
+        write_ini(work)
 
         failures = 0
-        skipped = []
-        for label, want in expected.items():
-            if label not in got:
-                skipped.append(label)
-                continue
-            if got[label] != want:
-                failures += 1
-                print(f"FAIL {label}: exe={got[label]} py={want}")
-            else:
-                print(f"ok   {label} {want}")
-        for label in skipped:
-            print(f"skip {label} (exe did not produce it)")
-
-        if proc.returncode != 0 and expected:
+        data = os.urandom(8 * 1024 * 1024)
+        sample = os.path.join(work, "sample_8mb.bin")
+        with open(sample, "wb") as f:
+            f.write(data)
+        code, got, out = run_exe(exe, sample)
+        if code != 0:
             failures += 1
-            print(f"FAIL exit code {proc.returncode}: {out.strip()}")
+            print(f"FAIL exit code {code}: {out.strip()}")
+        failures += compare(got, expected(data), "8MB")
+
+        for size in BOUNDARY_SIZES:
+            data = bytes((i * 131 + 7) & 0xFF for i in range(size))
+            sample = os.path.join(work, f"size_{size}.bin")
+            with open(sample, "wb") as f:
+                f.write(data)
+            code, got, out = run_exe(exe, sample)
+            if code != 0:
+                failures += 1
+                print(f"FAIL size={size} exit code {code}: {out.strip()}")
+            failures += compare(got, expected(data), f"size={size}")
+
         if failures:
             sys.exit(1)
-        print(f"PASS ({len(expected) - len(skipped)} algorithms compared)")
+        total = len(CASES) * (len(BOUNDARY_SIZES) + 1)
+        print(f"PASS ({total} digest comparisons)")
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
