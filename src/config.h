@@ -17,6 +17,9 @@ struct Config {
     bool minimizeToTray = true;
     bool fadeIn = true;
     bool mica = true;
+    int undoSeconds = 5;
+    int sliverW = 8;
+    int sliverH = 80;
     int x = 0;
     int y = 0;
     bool hasPos = false;

@@ -59,6 +59,9 @@ enum HitKind {
     kRename,
     kCopy,
     kSwitch,
+    kTheme,
+    kStepMinus,
+    kStepPlus,
     kUndo,
     kReset,
 };
@@ -79,6 +82,11 @@ struct UiLayout {
     RECT progress{}, statusRow{};
     std::vector<RECT> rows, renameBtns, copyBtns;
     RECT footer{}, undoBtn{}, resetBtn{};
+    RECT sectionAppearance{}, sectionBehavior{}, sectionAlgorithms{};
+    RECT themeRow{}, themeAuto{}, themeDark{}, themeLight{};
+    RECT undoRow{}, undoMinus{}, undoPlus{};
+    RECT sliverWRow{}, sliverWMinus{}, sliverWPlus{};
+    RECT sliverHRow{}, sliverHMinus{}, sliverHPlus{};
     std::vector<RECT> switchRows, switches;
 };
 
@@ -167,6 +175,8 @@ struct AppState {
 };
 
 AppState* g_app = nullptr;
+
+void PositionSliver();
 
 int Scale(int value) { return MulDiv(value, g_app->dpi, 96); }
 
@@ -393,13 +403,16 @@ Metrics GetMetrics() {
 
 int DesiredHeight() {
     Metrics m = GetMetrics();
+    int rowH = Scale(34);
+    int secH = Scale(22);
     int h = m.headerH;
     if (!g_app->settingsPage) {
         h += m.barTopGap + m.barH + m.statusGap + m.statusH + m.listGap;
         h += (int)g_app->algos.size() * m.rowH;
     } else {
         h += m.listGap;
-        h += (int)g_app->settings.size() * m.rowH;
+        h += 3 * secH;
+        h += 14 * rowH;
     }
     h += m.footerGap + m.footerH + m.bottomPad;
     return h;
@@ -458,16 +471,60 @@ void ComputeLayout() {
                      L.footer.right - Scale(8), L.footer.bottom - Scale(4)};
     } else {
         int yy = contentTop + m.listGap;
+        int rowH = Scale(34);
+        int secH = Scale(22);
+        int right = rc.right - m.pad;
+
+        L.sectionAppearance = {m.pad, yy, right, yy + secH};
+        yy += secH;
+        L.themeRow = {m.pad - Scale(4), yy, right + Scale(4), yy + rowH};
+        {
+            int bw = Scale(46);
+            int bh = Scale(24);
+            int gap = Scale(6);
+            int bx = right - bw;
+            int by = yy + (rowH - bh) / 2;
+            L.themeLight = {bx, by, bx + bw, by + bh};
+            bx -= gap + bw;
+            L.themeDark = {bx, by, bx + bw, by + bh};
+            bx -= gap + bw;
+            L.themeAuto = {bx, by, bx + bw, by + bh};
+        }
+        yy += rowH;
+
+        L.sectionBehavior = {m.pad, yy, right, yy + secH};
+        yy += secH;
+        auto layoutStepper = [&](RECT& rowRc, RECT& minus, RECT& plus) {
+            rowRc = {m.pad - Scale(4), yy, right + Scale(4), yy + rowH};
+            int bw = Scale(24);
+            int bh = Scale(24);
+            int gap = Scale(8);
+            int valueW = Scale(64);
+            int bx = right - bw;
+            int by = yy + (rowH - bh) / 2;
+            plus = {bx, by, bx + bw, by + bh};
+            int valueRight = bx - gap;
+            int valueLeft = valueRight - valueW;
+            int minusRight = valueLeft - gap;
+            minus = {minusRight - bw, by, minusRight, by + bh};
+            yy += rowH;
+        };
+        layoutStepper(L.undoRow, L.undoMinus, L.undoPlus);
+        layoutStepper(L.sliverWRow, L.sliverWMinus, L.sliverWPlus);
+        layoutStepper(L.sliverHRow, L.sliverHMinus, L.sliverHPlus);
+
+        L.sectionAlgorithms = {m.pad, yy, right, yy + secH};
+        yy += secH;
         int swW = Scale(34);
         int swH = Scale(20);
         for (size_t i = 0; i < g_app->settings.size(); ++i) {
-            L.switchRows.push_back({m.pad - Scale(4), yy, rc.right - m.pad + Scale(4), yy + m.rowH});
-            int sx = rc.right - m.pad - swW;
-            int sy = yy + (m.rowH - swH) / 2;
+            L.switchRows.push_back({m.pad - Scale(4), yy, right + Scale(4), yy + rowH});
+            int sx = right - swW;
+            int sy = yy + (rowH - swH) / 2;
             L.switches.push_back({sx, sy, sx + swW, sy + swH});
-            yy += m.rowH;
+            yy += rowH;
         }
-        L.footer = {m.pad, yy + m.footerGap, rc.right - m.pad, yy + m.footerGap + m.footerH};
+        L.footer = {m.pad, yy + m.footerGap, right, yy + m.footerGap + m.footerH};
         L.resetBtn = {L.footer.right - Scale(76), L.footer.top + Scale(2), L.footer.right,
                       L.footer.bottom - Scale(2)};
     }
@@ -591,6 +648,15 @@ void ToggleSetting(int index) {
 }
 
 void ResetSettings() {
+    g_app->config.theme = 0;
+    g_app->config.undoSeconds = 5;
+    g_app->config.sliverW = 8;
+    g_app->config.sliverH = 80;
+    WritePrivateProfileStringW(L"ui", L"theme", L"auto", g_app->iniPath.c_str());
+    WritePrivateProfileStringW(L"ui", L"undo_seconds", L"5", g_app->iniPath.c_str());
+    WritePrivateProfileStringW(L"ui", L"sliver_w", L"8", g_app->iniPath.c_str());
+    WritePrivateProfileStringW(L"ui", L"sliver_h", L"80", g_app->iniPath.c_str());
+    ApplyTheme();
     static const wchar_t* kDefault[] = {L"xxh", L"xxh3", L"md5", L"sha1"};
     for (auto& item : g_app->settings) {
         item.on = false;
@@ -602,6 +668,45 @@ void ResetSettings() {
         }
     }
     ApplySettingsFromItems();
+    if (g_app->sliver) PositionSliver();
+}
+
+void SetThemeChoice(int index) {
+    if (index < 0 || index > 2) return;
+    static const wchar_t* kNames[] = {L"auto", L"dark", L"light"};
+    g_app->config.theme = index;
+    WritePrivateProfileStringW(L"ui", L"theme", kNames[index], g_app->iniPath.c_str());
+    ApplyTheme();
+    InvalidateRect(g_app->hwnd, nullptr, FALSE);
+}
+
+void StepSetting(int index, int dir) {
+    wchar_t buf[16] = {};
+    if (index == 0) {
+        int value = g_app->config.undoSeconds + dir;
+        if (value < 2) value = 2;
+        if (value > 30) value = 30;
+        g_app->config.undoSeconds = value;
+        swprintf_s(buf, L"%d", value);
+        WritePrivateProfileStringW(L"ui", L"undo_seconds", buf, g_app->iniPath.c_str());
+    } else if (index == 1) {
+        int value = g_app->config.sliverW + dir * 2;
+        if (value < 6) value = 6;
+        if (value > 16) value = 16;
+        g_app->config.sliverW = value;
+        swprintf_s(buf, L"%d", value);
+        WritePrivateProfileStringW(L"ui", L"sliver_w", buf, g_app->iniPath.c_str());
+        if (g_app->sliver) PositionSliver();
+    } else if (index == 2) {
+        int value = g_app->config.sliverH + dir * 10;
+        if (value < 60) value = 60;
+        if (value > 240) value = 240;
+        g_app->config.sliverH = value;
+        swprintf_s(buf, L"%d", value);
+        WritePrivateProfileStringW(L"ui", L"sliver_h", buf, g_app->iniPath.c_str());
+        if (g_app->sliver) PositionSliver();
+    }
+    InvalidateRect(g_app->hwnd, nullptr, FALSE);
 }
 
 int CountEnabled() {
@@ -682,7 +787,8 @@ void RenameRow(int index) {
     }
     g_app->undoOld = g_app->currentPath;
     g_app->undoNew = target;
-    g_app->undoUntil = GetTickCount64() + 5000;
+    g_app->undoUntil =
+        GetTickCount64() + (ULONGLONG)g_app->config.undoSeconds * 1000ull;
     g_app->currentPath = target;
     ClearTransient();
     InvalidateRect(g_app->hwnd, nullptr, FALSE);
@@ -772,8 +878,8 @@ void ApplyTopmost(HWND hwnd) {
 
 void PositionSliver() {
     if (!g_app->edgeCollapsed || !g_app->sliver) return;
-    int w = Scale(g_app->sliverWide ? 12 : 8);
-    int h = Scale(132);
+    int w = Scale(g_app->config.sliverW + (g_app->sliverWide ? 4 : 0));
+    int h = Scale(g_app->config.sliverH);
     RECT rr = g_app->edgeRestoreRect;
     int y = rr.top + ((rr.bottom - rr.top) - h) / 2;
     int minY = g_app->edgeWork.top + Scale(8);
@@ -1046,6 +1152,15 @@ Hit HitTestAt(POINT pt) {
         if (UndoActive() && PtIn(L.undoBtn, pt)) return {kUndo, -1};
     } else {
         if (PtIn(L.iconBack, pt)) return {kBack, -1};
+        if (PtIn(L.themeAuto, pt)) return {kTheme, 0};
+        if (PtIn(L.themeDark, pt)) return {kTheme, 1};
+        if (PtIn(L.themeLight, pt)) return {kTheme, 2};
+        if (PtIn(L.undoMinus, pt)) return {kStepMinus, 0};
+        if (PtIn(L.undoPlus, pt)) return {kStepPlus, 0};
+        if (PtIn(L.sliverWMinus, pt)) return {kStepMinus, 1};
+        if (PtIn(L.sliverWPlus, pt)) return {kStepPlus, 1};
+        if (PtIn(L.sliverHMinus, pt)) return {kStepMinus, 2};
+        if (PtIn(L.sliverHPlus, pt)) return {kStepPlus, 2};
         for (size_t i = 0; i < L.switches.size(); ++i) {
             RECT r = L.switches[i];
             InflateRect(&r, Scale(4), Scale(6));
@@ -1315,6 +1430,45 @@ void PaintTo(HDC hdc) {
                 }
             }
         } else {
+            auto pillBg = [&](const RECT& r, bool hovered, bool selected) {
+                float x = (float)r.left;
+                float y = (float)r.top;
+                float w = (float)(r.right - r.left);
+                float h = (float)(r.bottom - r.top);
+                COLORREF fill =
+                    selected ? t.accent : hovered ? MixColor(t.field, t.accent, 0.18) : t.field;
+                FillRound(g, x, y, w, h, (float)Scale(7), Gc(fill));
+                if (!selected) {
+                    StrokeRound(g, x + 0.5f, y + 0.5f, w - 1, h - 1, (float)Scale(7),
+                                Gc(t.border), 1.0f);
+                }
+            };
+            auto stepBg = [&](const RECT& r, bool hovered) {
+                float x = (float)r.left;
+                float y = (float)r.top;
+                float w = (float)(r.right - r.left);
+                float h = (float)(r.bottom - r.top);
+                COLORREF fill = hovered ? MixColor(t.field, t.accent, 0.18) : t.field;
+                FillRound(g, x, y, w, h, (float)Scale(7), Gc(fill));
+                StrokeRound(g, x + 0.5f, y + 0.5f, w - 1, h - 1, (float)Scale(7), Gc(t.border),
+                            1.0f);
+            };
+            auto themeHover = [&](int idx) {
+                return g_app->hoverKind == kTheme && g_app->hoverIndex == idx;
+            };
+            pillBg(L.themeAuto, themeHover(0), g_app->config.theme == 0);
+            pillBg(L.themeDark, themeHover(1), g_app->config.theme == 1);
+            pillBg(L.themeLight, themeHover(2), g_app->config.theme == 2);
+            auto stepHover = [&](int kind, int idx) {
+                return g_app->hoverKind == kind && g_app->hoverIndex == idx;
+            };
+            stepBg(L.undoMinus, stepHover(kStepMinus, 0));
+            stepBg(L.undoPlus, stepHover(kStepPlus, 0));
+            stepBg(L.sliverWMinus, stepHover(kStepMinus, 1));
+            stepBg(L.sliverWPlus, stepHover(kStepPlus, 1));
+            stepBg(L.sliverHMinus, stepHover(kStepMinus, 2));
+            stepBg(L.sliverHPlus, stepHover(kStepPlus, 2));
+
             for (size_t i = 0; i < L.switchRows.size(); ++i) {
                 const RECT& row = L.switchRows[i];
                 if (g_app->hoverKind == kSwitch && g_app->hoverIndex == (int)i) {
@@ -1441,6 +1595,59 @@ void PaintTo(HDC hdc) {
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         DrawTextGdi(mem, g_app->fontUi, t.muted, sub, subRect,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        auto sectionText = [&](const RECT& r, const wchar_t* text) {
+            RECT tr = r;
+            tr.left += Scale(2);
+            DrawTextGdi(mem, g_app->fontUi, t.muted, text, tr,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        };
+        sectionText(L.sectionAppearance, L"外观");
+        sectionText(L.sectionBehavior, L"行为");
+        sectionText(L.sectionAlgorithms, L"算法");
+
+        auto rowLabel = [&](const RECT& row, const wchar_t* text) {
+            RECT tr = {m.pad + Scale(16), row.top, m.pad + Scale(130), row.bottom};
+            DrawTextGdi(mem, g_app->fontLabel, t.text, text, tr,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        };
+        rowLabel(L.themeRow, L"主题");
+        auto themeText = [&](const RECT& r, const wchar_t* text, int idx) {
+            bool selected = g_app->config.theme == idx;
+            DrawTextGdi(mem, g_app->fontUi, selected ? t.accentText : t.text, text, r,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        };
+        themeText(L.themeAuto, L"自动", 0);
+        themeText(L.themeDark, L"深色", 1);
+        themeText(L.themeLight, L"浅色", 2);
+
+        rowLabel(L.undoRow, L"撤销时长");
+        rowLabel(L.sliverWRow, L"贴边条宽");
+        rowLabel(L.sliverHRow, L"贴边条高");
+        auto stepText = [&](const RECT& btn, const wchar_t* text, int kind, int idx) {
+            bool hovered = g_app->hoverKind == kind && g_app->hoverIndex == idx;
+            DrawTextGdi(mem, g_app->fontUi, hovered ? t.text : t.muted, text, btn,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        };
+        stepText(L.undoMinus, L"−", kStepMinus, 0);
+        stepText(L.undoPlus, L"+", kStepPlus, 0);
+        stepText(L.sliverWMinus, L"−", kStepMinus, 1);
+        stepText(L.sliverWPlus, L"+", kStepPlus, 1);
+        stepText(L.sliverHMinus, L"−", kStepMinus, 2);
+        stepText(L.sliverHPlus, L"+", kStepPlus, 2);
+        auto stepValue = [&](const RECT& minus, const RECT& plus, const RECT& row,
+                             const std::wstring& text) {
+            RECT vr = {minus.right + Scale(8), row.top, plus.left - Scale(8), row.bottom};
+            DrawTextGdi(mem, g_app->fontUi, t.text, text, vr,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        };
+        wchar_t value[32];
+        swprintf_s(value, L"%d 秒", g_app->config.undoSeconds);
+        stepValue(L.undoMinus, L.undoPlus, L.undoRow, value);
+        swprintf_s(value, L"%d px", g_app->config.sliverW);
+        stepValue(L.sliverWMinus, L.sliverWPlus, L.sliverWRow, value);
+        swprintf_s(value, L"%d px", g_app->config.sliverH);
+        stepValue(L.sliverHMinus, L.sliverHPlus, L.sliverHRow, value);
         for (size_t i = 0; i < L.switchRows.size(); ++i) {
             const RECT& row = L.switchRows[i];
             RECT labelRect = {m.pad + Scale(16), row.top, m.pad + Scale(96), row.bottom};
@@ -1453,7 +1660,7 @@ void PaintTo(HDC hdc) {
             DrawTextGdi(mem, g_app->fontUi, t.muted, hint, hintRect,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
-        std::wstring hint = L"调整后立即生效 · 写入 hash_tool.ini";
+        std::wstring hint = L"调整立即写入 ini · 恢复默认重置全部";
         RECT hintRect = {L.footer.left, L.footer.top, L.resetBtn.left - Scale(6), L.footer.bottom};
         DrawTextGdi(mem, g_app->fontUi, t.muted, hint, hintRect,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -1507,6 +1714,15 @@ void HandleClick(POINT pt) {
             break;
         case kSwitch:
             ToggleSetting(hit.index);
+            break;
+        case kTheme:
+            SetThemeChoice(hit.index);
+            break;
+        case kStepMinus:
+            StepSetting(hit.index, -1);
+            break;
+        case kStepPlus:
+            StepSetting(hit.index, 1);
             break;
         case kUndo:
             UndoRename();
@@ -2129,7 +2345,9 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
     sc.lpszClassName = kSliverClass;
     RegisterClassExW(&sc);
     state.sliver = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kSliverClass, L"", WS_POPUP,
-                                   0, 0, Scale(8), Scale(132), nullptr, nullptr, instance, nullptr);
+                                   0, 0, Scale(state.config.sliverW),
+                                   Scale(state.config.sliverH), nullptr, nullptr, instance,
+                                   nullptr);
     if (state.sliver) {
         DragAcceptFiles(state.sliver, TRUE);
         auto* sliverTarget = new FileDropTarget(state.sliver, true, []() { RestoreFromEdge(); });

@@ -93,6 +93,21 @@ Config LoadConfig(const std::wstring& iniPath) {
     cfg.fadeIn = GetPrivateProfileIntW(L"ui", L"fade", 1, ini) != 0;
     cfg.mica = GetPrivateProfileIntW(L"ui", L"mica", 1, ini) != 0;
 
+    int undoSeconds = GetPrivateProfileIntW(L"ui", L"undo_seconds", 5, ini);
+    if (undoSeconds < 2) undoSeconds = 2;
+    if (undoSeconds > 30) undoSeconds = 30;
+    cfg.undoSeconds = undoSeconds;
+
+    int sliverW = GetPrivateProfileIntW(L"ui", L"sliver_w", 8, ini);
+    if (sliverW < 6) sliverW = 6;
+    if (sliverW > 16) sliverW = 16;
+    cfg.sliverW = sliverW;
+
+    int sliverH = GetPrivateProfileIntW(L"ui", L"sliver_h", 80, ini);
+    if (sliverH < 60) sliverH = 60;
+    if (sliverH > 240) sliverH = 240;
+    cfg.sliverH = sliverH;
+
     wchar_t xbuf[16] = {};
     wchar_t ybuf[16] = {};
     GetPrivateProfileStringW(L"ui", L"x", L"", xbuf, 16, ini);
@@ -124,6 +139,9 @@ void WriteDefaultConfigIfMissing(const std::wstring& iniPath) {
         "minimize_to_tray=1\r\n"
         "fade=1\r\n"
         "mica=1\r\n"
+        "undo_seconds=5\r\n"
+        "sliver_w=8\r\n"
+        "sliver_h=80\r\n"
         "\r\n"
         "[hash]\r\n"
         "list=xxh,xxh3,md5,sha1\r\n";
