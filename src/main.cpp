@@ -107,9 +107,13 @@ struct AppState {
 
     int windowWidth96 = 420;
     bool dragging = false;
+    bool dragMoved = false;
     POINT dragStartPoint{};
     RECT dragStartRect{};
     bool edgeCollapsed = false;
+    bool edgeSession = false;
+    bool dialogOpen = false;
+    bool windowActive = true;
     int edgeSide = 0;
     RECT edgeRestoreRect{};
     RECT edgeWork{};
@@ -814,6 +818,8 @@ void PaintSliver(HDC hdc) {
 void RestoreFromEdge() {
     if (!g_app->edgeCollapsed) return;
     g_app->edgeCollapsed = false;
+    g_app->edgeSession = true;
+    g_app->windowActive = true;
     g_app->sliverHover = false;
     g_app->sliverWide = false;
     ShowWindow(g_app->sliver, SW_HIDE);
@@ -844,11 +850,33 @@ void RestoreFromEdge() {
 
 void CollapseToEdge() {
     g_app->edgeCollapsed = true;
+    g_app->edgeSession = false;
+    g_app->windowActive = false;
     g_app->sliverHover = false;
     g_app->sliverWide = false;
     ShowWindow(g_app->hwnd, SW_HIDE);
     PositionSliver();
     ShowWindow(g_app->sliver, SW_SHOWNA);
+}
+
+void CollapseEdgeSession() {
+    if (!g_app->edgeSession || g_app->edgeCollapsed || !g_app->hwnd) return;
+    if (g_app->computing) return;
+    RECT wr = {};
+    GetWindowRect(g_app->hwnd, &wr);
+    HMONITOR mon = MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = {sizeof(mi)};
+    if (!GetMonitorInfoW(mon, &mi)) return;
+    int side = g_app->edgeSide;
+    if (side != kEdgeLeft && side != kEdgeRight) {
+        int distLeft = wr.left - mi.rcWork.left;
+        int distRight = mi.rcWork.right - wr.right;
+        side = distLeft <= distRight ? kEdgeLeft : kEdgeRight;
+    }
+    g_app->edgeSide = side;
+    g_app->edgeWork = mi.rcWork;
+    g_app->edgeRestoreRect = wr;
+    CollapseToEdge();
 }
 
 void CheckEdgeCollapse() {
@@ -863,7 +891,10 @@ void CheckEdgeCollapse() {
     int side = 0;
     if (wr.left <= mi.rcWork.left + threshold) side = kEdgeLeft;
     else if (wr.right >= mi.rcWork.right - threshold) side = kEdgeRight;
-    if (!side) return;
+    if (!side) {
+        g_app->edgeSession = false;
+        return;
+    }
     g_app->edgeRestoreRect = wr;
     g_app->edgeWork = mi.rcWork;
     g_app->edgeSide = side;
@@ -932,6 +963,7 @@ void RestoreFromTray() {
         RestoreFromEdge();
         return;
     }
+    g_app->windowActive = true;
     ShowWindow(g_app->hwnd, SW_SHOW);
     SetForegroundWindow(g_app->hwnd);
 }
@@ -978,6 +1010,8 @@ void ShowTrayHint() {
 }
 
 void HideToTray() {
+    g_app->edgeSession = false;
+    g_app->windowActive = false;
     ShowWindow(g_app->hwnd, SW_HIDE);
     ShowTrayHint();
 }
@@ -1588,7 +1622,11 @@ bool PickFile(std::wstring& outPath) {
     ofn.lpstrFile = buffer;
     ofn.nMaxFile = 32768;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_EXPLORER;
-    if (!GetOpenFileNameW(&ofn)) return false;
+    g_app->dialogOpen = true;
+    BOOL ok = GetOpenFileNameW(&ofn);
+    g_app->dialogOpen = false;
+    g_app->windowActive = true;
+    if (!ok) return false;
     outPath = buffer;
     return true;
 }
@@ -1675,6 +1713,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 ClientToScreen(hwnd, &pt);
                 int dx = pt.x - g_app->dragStartPoint.x;
                 int dy = pt.y - g_app->dragStartPoint.y;
+                if (dx != 0 || dy != 0) g_app->dragMoved = true;
                 SetWindowPos(hwnd, nullptr, g_app->dragStartRect.left + dx,
                              g_app->dragStartRect.top + dy, 0, 0,
                              SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1698,11 +1737,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
 
+        case WM_ACTIVATE:
+            g_app->windowActive = LOWORD(wParam) != WA_INACTIVE;
+            if (LOWORD(wParam) == WA_INACTIVE && g_app->edgeSession && !g_app->computing &&
+                !g_app->dialogOpen) {
+                CollapseEdgeSession();
+            }
+            return 0;
+
         case WM_LBUTTONDOWN: {
             POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             if (g_app->uiReady && !g_app->dragging && PtIn(g_app->layout.header, pt) &&
                 HitTestAt(pt).kind == kNone) {
                 g_app->dragging = true;
+                g_app->dragMoved = false;
                 GetCursorPos(&g_app->dragStartPoint);
                 GetWindowRect(hwnd, &g_app->dragStartRect);
                 SetCapture(hwnd);
@@ -1719,7 +1767,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             if (g_app->dragging) {
                 g_app->dragging = false;
                 ReleaseCapture();
-                CheckEdgeCollapse();
+                bool moved = g_app->dragMoved;
+                g_app->dragMoved = false;
+                if (moved) CheckEdgeCollapse();
                 return 0;
             }
             POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -1800,6 +1850,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 swprintf_s(buf, L"完成 · %.1f 秒 · %.1f MB/s", seconds, mb / seconds);
                 g_app->baseStatus = buf;
                 g_app->baseError = false;
+            }
+            if (g_app->edgeSession && !g_app->dialogOpen && !g_app->windowActive) {
+                CollapseEdgeSession();
             }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
