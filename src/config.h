@@ -7,7 +7,7 @@
 
 struct Config {
     bool topmost = true;
-    int width = 520;
+    int width = 420;
     int bufferKb = 4096;
     std::vector<std::wstring> hashList;
 

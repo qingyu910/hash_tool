@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -44,6 +45,9 @@ enum : int {
     kTrayExit = 4102,
 };
 const UINT kTimerTick = 1;
+const wchar_t kSliverClass[] = L"QingyuHashSliver";
+const int kEdgeLeft = 1;
+const int kEdgeRight = 2;
 
 enum HitKind {
     kNone = 0,
@@ -100,6 +104,20 @@ struct AppState {
     std::wstring currentPath;
     uint64_t fileSize = 0;
     bool hasSize = false;
+
+    int windowWidth96 = 420;
+    bool dragging = false;
+    POINT dragStartPoint{};
+    RECT dragStartRect{};
+    bool edgeCollapsed = false;
+    int edgeSide = 0;
+    RECT edgeRestoreRect{};
+    RECT edgeWork{};
+    HWND sliver = nullptr;
+    IDropTarget* sliverDrop = nullptr;
+    bool sliverHover = false;
+    bool sliverWide = false;
+    bool sliverTracking = false;
 
     HFONT fontUi = nullptr;
     HFONT fontTitle = nullptr;
@@ -296,6 +314,7 @@ void ApplyTheme() {
     BuildTheme();
     ApplyWindowChrome();
     InvalidateRect(g_app->hwnd, nullptr, FALSE);
+    if (g_app->sliver) InvalidateRect(g_app->sliver, nullptr, FALSE);
 }
 
 void CreateFonts() {
@@ -453,7 +472,7 @@ void ComputeLayout() {
 
 void ResizeToContent() {
     if (!g_app->hwnd) return;
-    int width = Scale(420);
+    int width = Scale(g_app->windowWidth96);
     int height = DesiredHeight();
     SetWindowPos(g_app->hwnd, nullptr, 0, 0, width, height,
                  SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -738,6 +757,7 @@ void SavePlacement() {
     };
     write(L"x", std::to_wstring(wr.left));
     write(L"y", std::to_wstring(wr.top));
+    write(L"width", std::to_wstring(MulDiv(wr.right - wr.left, 96, g_app->dpi)));
     write(L"topmost", g_app->topmost ? L"1" : L"0");
 }
 
@@ -746,7 +766,172 @@ void ApplyTopmost(HWND hwnd) {
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
+void PositionSliver() {
+    if (!g_app->edgeCollapsed || !g_app->sliver) return;
+    int w = Scale(g_app->sliverWide ? 12 : 8);
+    int h = Scale(132);
+    RECT rr = g_app->edgeRestoreRect;
+    int y = rr.top + ((rr.bottom - rr.top) - h) / 2;
+    int minY = g_app->edgeWork.top + Scale(8);
+    int maxY = g_app->edgeWork.bottom - Scale(8) - h;
+    if (y < minY) y = minY;
+    if (y > maxY) y = maxY;
+    int x = g_app->edgeSide == kEdgeLeft ? g_app->edgeWork.left : g_app->edgeWork.right - w;
+    SetWindowPos(g_app->sliver, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    HRGN region = CreateRoundRectRgn(0, 0, w + 1, h + 1, Scale(8), Scale(8));
+    SetWindowRgn(g_app->sliver, region, TRUE);
+}
+
+void PaintSliver(HDC hdc) {
+    RECT rc = {};
+    GetClientRect(g_app->sliver, &rc);
+    int w = rc.right;
+    int h = rc.bottom;
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+    HGDIOBJ old = SelectObject(mem, bmp);
+    {
+        Graphics g(mem);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        COLORREF color =
+            (g_app->sliverHover || g_app->dragHot) ? g_app->theme.accentHover : g_app->theme.accent;
+        SolidBrush bg(Gc(color));
+        g.FillRectangle(&bg, 0, 0, w, h);
+        SolidBrush dot(Gc(g_app->theme.accentText));
+        float cx = w / 2.0f;
+        float r = (float)Scale(2);
+        for (int i = -1; i <= 1; ++i) {
+            float cy = h / 2.0f + i * (float)Scale(10);
+            g.FillEllipse(&dot, cx - r, cy - r, r * 2, r * 2);
+        }
+    }
+    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+void RestoreFromEdge() {
+    if (!g_app->edgeCollapsed) return;
+    g_app->edgeCollapsed = false;
+    g_app->sliverHover = false;
+    g_app->sliverWide = false;
+    ShowWindow(g_app->sliver, SW_HIDE);
+    RECT r = g_app->edgeRestoreRect;
+    MONITORINFO mi = {sizeof(mi)};
+    HMONITOR mon = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+    if (GetMonitorInfoW(mon, &mi)) {
+        int w = r.right - r.left;
+        int h = r.bottom - r.top;
+        if (r.left < mi.rcWork.left) r.left = mi.rcWork.left;
+        if (r.top < mi.rcWork.top) r.top = mi.rcWork.top;
+        if (r.left + w > mi.rcWork.right) r.left = mi.rcWork.right - w;
+        if (r.top + h > mi.rcWork.bottom) r.top = mi.rcWork.bottom - h;
+        r.right = r.left + w;
+        r.bottom = r.top + h;
+    }
+    SetWindowPos(g_app->hwnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    ShowWindow(g_app->hwnd, SW_SHOW);
+    SetForegroundWindow(g_app->hwnd);
+    RECT cr = {};
+    GetClientRect(g_app->hwnd, &cr);
+    g_app->windowWidth96 = MulDiv(cr.right, 96, g_app->dpi);
+    ResizeToContent();
+    ComputeLayout();
+    InvalidateRect(g_app->hwnd, nullptr, FALSE);
+}
+
+void CollapseToEdge() {
+    g_app->edgeCollapsed = true;
+    g_app->sliverHover = false;
+    g_app->sliverWide = false;
+    ShowWindow(g_app->hwnd, SW_HIDE);
+    PositionSliver();
+    ShowWindow(g_app->sliver, SW_SHOWNA);
+}
+
+void CheckEdgeCollapse() {
+    if (g_app->edgeCollapsed || !g_app->hwnd) return;
+    if (!IsWindowVisible(g_app->hwnd) || IsIconic(g_app->hwnd)) return;
+    RECT wr = {};
+    GetWindowRect(g_app->hwnd, &wr);
+    HMONITOR mon = MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = {sizeof(mi)};
+    if (!GetMonitorInfoW(mon, &mi)) return;
+    int threshold = Scale(6);
+    int side = 0;
+    if (wr.left <= mi.rcWork.left + threshold) side = kEdgeLeft;
+    else if (wr.right >= mi.rcWork.right - threshold) side = kEdgeRight;
+    if (!side) return;
+    g_app->edgeRestoreRect = wr;
+    g_app->edgeWork = mi.rcWork;
+    g_app->edgeSide = side;
+    CollapseToEdge();
+}
+
+LRESULT CALLBACK SliverProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+        case WM_PAINT: {
+            PAINTSTRUCT ps = {};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            PaintSliver(hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_MOUSEMOVE:
+            if (!g_app->sliverTracking) {
+                TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, hwnd, 0};
+                TrackMouseEvent(&track);
+                g_app->sliverTracking = true;
+            }
+            if (!g_app->sliverHover) {
+                g_app->sliverHover = true;
+                g_app->sliverWide = true;
+                PositionSliver();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return 0;
+        case WM_MOUSELEAVE:
+            g_app->sliverTracking = false;
+            g_app->sliverHover = false;
+            g_app->sliverWide = false;
+            PositionSliver();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case WM_SETCURSOR:
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        case WM_LBUTTONUP:
+            RestoreFromEdge();
+            return 0;
+        case WM_DROPFILES: {
+            HDROP drop = (HDROP)wParam;
+            UINT len = DragQueryFileW(drop, 0, nullptr, 0);
+            if (len > 0) {
+                std::wstring path((size_t)len + 1, L'\0');
+                DragQueryFileW(drop, 0, path.data(), len + 1);
+                path.resize(len);
+                DragFinish(drop);
+                RestoreFromEdge();
+                StartHash(path);
+                return 0;
+            }
+            DragFinish(drop);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
 void RestoreFromTray() {
+    if (g_app->edgeCollapsed) {
+        RestoreFromEdge();
+        return;
+    }
     ShowWindow(g_app->hwnd, SW_SHOW);
     SetForegroundWindow(g_app->hwnd);
 }
@@ -1302,7 +1487,8 @@ void HandleClick(POINT pt) {
 
 class FileDropTarget final : public IDropTarget {
 public:
-    explicit FileDropTarget(HWND hwnd) : hwnd_(hwnd) {}
+    FileDropTarget(HWND hwnd, bool sliver, std::function<void()> onRestore)
+        : hwnd_(hwnd), sliver_(sliver), onRestore_(std::move(onRestore)) {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -1357,7 +1543,7 @@ public:
                 path.resize(len);
                 GlobalUnlock(stg.hGlobal);
                 ReleaseStgMedium(&stg);
-                RestoreFromTray();
+                onRestore_();
                 StartHash(path);
                 *effect = DROPEFFECT_COPY;
                 return S_OK;
@@ -1375,6 +1561,12 @@ private:
     }
 
     void SetHot(bool hot) {
+        if (sliver_) {
+            if (g_app->sliverHover == hot) return;
+            g_app->sliverHover = hot;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
         if (g_app->dragHot == hot) return;
         g_app->dragHot = hot;
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1382,6 +1574,8 @@ private:
 
     ULONG refs_ = 1;
     HWND hwnd_;
+    bool sliver_ = false;
+    std::function<void()> onRestore_;
     bool dropOk_ = false;
 };
 
@@ -1405,6 +1599,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             g_app->hwnd = hwnd;
             break;
 
+        case WM_NCCALCSIZE:
+            if (wParam) return 0;
+            break;
+
         case WM_CREATE:
             return 0;
 
@@ -1425,18 +1623,38 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
         case WM_SIZE:
             if (g_app->uiReady && wParam != SIZE_MINIMIZED) {
+                RECT rc = {};
+                GetClientRect(hwnd, &rc);
+                int width96 = MulDiv(rc.right, 96, g_app->dpi);
+                if (width96 < 380) width96 = 380;
+                if (width96 > 1000) width96 = 1000;
+                g_app->windowWidth96 = width96;
                 ComputeLayout();
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
 
+        case WM_GETMINMAXINFO: {
+            MINMAXINFO* info = (MINMAXINFO*)lParam;
+            info->ptMinTrackSize.x = Scale(380);
+            info->ptMaxTrackSize.x = Scale(1000);
+            int height = DesiredHeight();
+            info->ptMinTrackSize.y = height;
+            info->ptMaxTrackSize.y = height;
+            return 0;
+        }
+
         case WM_NCHITTEST: {
             POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             POINT client = pt;
             ScreenToClient(hwnd, &client);
-            if (g_app->uiReady && PtIn(g_app->layout.header, client)) {
-                Hit hit = HitTestAt(client);
-                if (hit.kind == kNone) return HTCAPTION;
+            if (g_app->uiReady) {
+                RECT rc = {};
+                GetClientRect(hwnd, &rc);
+                int edge = Scale(5);
+                if (client.x < edge) return HTLEFT;
+                if (client.x >= rc.right - edge) return HTRIGHT;
+                if (client.y < edge || client.y >= rc.bottom - edge) return HTCLIENT;
             }
             return DefWindowProcW(hwnd, message, wParam, lParam);
         }
@@ -1444,7 +1662,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         case WM_NCLBUTTONDBLCLK:
             return 0;
 
+        case WM_ENTERSIZEMOVE:
+            return 0;
+
+        case WM_EXITSIZEMOVE:
+            CheckEdgeCollapse();
+            return 0;
+
         case WM_MOUSEMOVE: {
+            if (g_app->dragging) {
+                POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                ClientToScreen(hwnd, &pt);
+                int dx = pt.x - g_app->dragStartPoint.x;
+                int dy = pt.y - g_app->dragStartPoint.y;
+                SetWindowPos(hwnd, nullptr, g_app->dragStartRect.left + dx,
+                             g_app->dragStartRect.top + dy, 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                return 0;
+            }
             if (!g_app->trackingMouse) {
                 TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, hwnd, 0};
                 TrackMouseEvent(&track);
@@ -1463,7 +1698,30 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
 
+        case WM_LBUTTONDOWN: {
+            POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (g_app->uiReady && !g_app->dragging && PtIn(g_app->layout.header, pt) &&
+                HitTestAt(pt).kind == kNone) {
+                g_app->dragging = true;
+                GetCursorPos(&g_app->dragStartPoint);
+                GetWindowRect(hwnd, &g_app->dragStartRect);
+                SetCapture(hwnd);
+                return 0;
+            }
+            break;
+        }
+
+        case WM_CAPTURECHANGED:
+            g_app->dragging = false;
+            return 0;
+
         case WM_LBUTTONUP: {
+            if (g_app->dragging) {
+                g_app->dragging = false;
+                ReleaseCapture();
+                CheckEdgeCollapse();
+                return 0;
+            }
             POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             HandleClick(pt);
             return 0;
@@ -1654,6 +1912,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 g_app->dropTarget->Release();
                 g_app->dropTarget = nullptr;
             }
+            if (g_app->sliverDrop) {
+                RevokeDragDrop(g_app->sliver);
+                g_app->sliverDrop->Release();
+                g_app->sliverDrop = nullptr;
+            }
+            if (g_app->sliver) {
+                DestroyWindow(g_app->sliver);
+                g_app->sliver = nullptr;
+            }
             PostQuitMessage(0);
             return 0;
     }
@@ -1728,6 +1995,7 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
     WriteDefaultConfigIfMissing(state.iniPath);
     state.algos = ResolveAlgos(state.config.hashList);
     state.topmost = state.config.topmost;
+    state.windowWidth96 = state.config.width;
 
     GdiplusStartupInput gdiInput;
     if (GdiplusStartup(&state.gdiToken, &gdiInput, nullptr) != Ok) return 1;
@@ -1753,10 +2021,10 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
     wc.hIconSm = iconSm ? iconSm : wc.hIcon;
     RegisterClassExW(&wc);
 
-    DWORD style = WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX;
+    DWORD style = WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX;
     HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, kWindowClass, kWindowTitle, style,
-                                CW_USEDEFAULT, CW_USEDEFAULT, Scale(420), 420, nullptr, nullptr,
-                                instance, nullptr);
+                                CW_USEDEFAULT, CW_USEDEFAULT, Scale(state.windowWidth96), 420,
+                                nullptr, nullptr, instance, nullptr);
     if (!hwnd) return 1;
 
     state.dpi = GetDpiForWindow(hwnd);
@@ -1795,10 +2063,28 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
 
     if (state.topmost) ApplyTopmost(hwnd);
 
-    auto* target = new FileDropTarget(hwnd);
+    auto* target = new FileDropTarget(hwnd, false, []() { RestoreFromTray(); });
     if (SUCCEEDED(RegisterDragDrop(hwnd, target))) state.dropTarget = target;
     else target->Release();
     DragAcceptFiles(hwnd, TRUE);
+
+    WNDCLASSEXW sc = {sizeof(sc)};
+    sc.lpfnWndProc = SliverProc;
+    sc.hInstance = instance;
+    sc.hCursor = LoadCursorW(nullptr, IDC_HAND);
+    sc.hbrBackground = nullptr;
+    sc.lpszClassName = kSliverClass;
+    RegisterClassExW(&sc);
+    state.sliver = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kSliverClass, L"", WS_POPUP,
+                                   0, 0, Scale(8), Scale(132), nullptr, nullptr, instance, nullptr);
+    if (state.sliver) {
+        DragAcceptFiles(state.sliver, TRUE);
+        auto* sliverTarget = new FileDropTarget(state.sliver, true, []() { RestoreFromEdge(); });
+        if (SUCCEEDED(RegisterDragDrop(state.sliver, sliverTarget))) state.sliverDrop = sliverTarget;
+        else sliverTarget->Release();
+        ShowWindow(state.sliver, SW_HIDE);
+    }
+
     AddTrayIcon();
 
     ACCEL accelEntry = {FVIRTKEY | FCONTROL, 'O', kCmdOpen};
@@ -1830,6 +2116,15 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
         RevokeDragDrop(hwnd);
         state.dropTarget->Release();
         state.dropTarget = nullptr;
+    }
+    if (state.sliverDrop) {
+        RevokeDragDrop(state.sliver);
+        state.sliverDrop->Release();
+        state.sliverDrop = nullptr;
+    }
+    if (state.sliver) {
+        DestroyWindow(state.sliver);
+        state.sliver = nullptr;
     }
     if (state.accel) DestroyAcceleratorTable(state.accel);
     DeleteFonts();

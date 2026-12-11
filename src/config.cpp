@@ -59,9 +59,9 @@ Config LoadConfig(const std::wstring& iniPath) {
 
     cfg.topmost = GetPrivateProfileIntW(L"ui", L"topmost", 1, ini) != 0;
 
-    int width = GetPrivateProfileIntW(L"ui", L"width", 520, ini);
+    int width = GetPrivateProfileIntW(L"ui", L"width", 420, ini);
     if (width < 380) width = 380;
-    if (width > 2000) width = 2000;
+    if (width > 1000) width = 1000;
     cfg.width = width;
 
     int bufferKb = GetPrivateProfileIntW(L"ui", L"buffer_kb", 4096, ini);
@@ -116,7 +116,7 @@ void WriteDefaultConfigIfMissing(const std::wstring& iniPath) {
         "; theme = auto | dark | light; density = normal | compact; accent = #RRGGBB\r\n"
         "[ui]\r\n"
         "topmost=1\r\n"
-        "width=520\r\n"
+        "width=420\r\n"
         "buffer_kb=4096\r\n"
         "theme=auto\r\n"
         "accent=#5E9BD8\r\n"
