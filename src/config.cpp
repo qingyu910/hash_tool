@@ -1,5 +1,6 @@
 #include "config.h"
 
+#include <cwchar>
 #include <cwctype>
 
 namespace {
@@ -32,6 +33,16 @@ std::vector<std::wstring> SplitList(const std::wstring& text) {
     return out;
 }
 
+bool ParseColor(const wchar_t* text, COLORREF* out) {
+    if (!text || !*text) return false;
+    if (*text == L'#') ++text;
+    wchar_t* end = nullptr;
+    unsigned long value = wcstoul(text, &end, 16);
+    if (end == text || *end != 0 || value > 0xFFFFFFul) return false;
+    *out = RGB((value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF);
+    return true;
+}
+
 }  // namespace
 
 std::wstring GetExeDir() {
@@ -49,7 +60,7 @@ Config LoadConfig(const std::wstring& iniPath) {
     cfg.topmost = GetPrivateProfileIntW(L"ui", L"topmost", 1, ini) != 0;
 
     int width = GetPrivateProfileIntW(L"ui", L"width", 520, ini);
-    if (width < 320) width = 320;
+    if (width < 380) width = 380;
     if (width > 2000) width = 2000;
     cfg.width = width;
 
@@ -62,6 +73,35 @@ Config LoadConfig(const std::wstring& iniPath) {
     GetPrivateProfileStringW(L"hash", L"list", kDefaultList, list, 512, ini);
     cfg.hashList = SplitList(list);
     if (cfg.hashList.empty()) cfg.hashList = SplitList(kDefaultList);
+
+    wchar_t theme[16] = {};
+    GetPrivateProfileStringW(L"ui", L"theme", L"auto", theme, 16, ini);
+    if (_wcsicmp(theme, L"dark") == 0) cfg.theme = 1;
+    else if (_wcsicmp(theme, L"light") == 0) cfg.theme = 2;
+    else cfg.theme = 0;
+
+    wchar_t accent[16] = {};
+    GetPrivateProfileStringW(L"ui", L"accent", L"", accent, 16, ini);
+    COLORREF accentColor = cfg.accent;
+    if (ParseColor(accent, &accentColor)) cfg.accent = accentColor;
+
+    wchar_t density[16] = {};
+    GetPrivateProfileStringW(L"ui", L"density", L"normal", density, 16, ini);
+    cfg.densityCompact = _wcsicmp(density, L"compact") == 0;
+
+    cfg.minimizeToTray = GetPrivateProfileIntW(L"ui", L"minimize_to_tray", 1, ini) != 0;
+    cfg.fadeIn = GetPrivateProfileIntW(L"ui", L"fade", 1, ini) != 0;
+    cfg.mica = GetPrivateProfileIntW(L"ui", L"mica", 1, ini) != 0;
+
+    wchar_t xbuf[16] = {};
+    wchar_t ybuf[16] = {};
+    GetPrivateProfileStringW(L"ui", L"x", L"", xbuf, 16, ini);
+    GetPrivateProfileStringW(L"ui", L"y", L"", ybuf, 16, ini);
+    if (xbuf[0] && ybuf[0]) {
+        cfg.x = _wtoi(xbuf);
+        cfg.y = _wtoi(ybuf);
+        cfg.hasPos = true;
+    }
     return cfg;
 }
 
@@ -70,13 +110,20 @@ void WriteDefaultConfigIfMissing(const std::wstring& iniPath) {
 
     static const char kDefaultIni[] =
         "; Hash Tool configuration\r\n"
-        "; width / buffer_kb are in pixels / KB at 96 DPI\r\n"
+        "; width / buffer_kb are in pixels at 96 DPI / KB\r\n"
         "; list = comma separated algorithm names, order defines UI row order\r\n"
         "; supported: xxh xxh_32 xxh_64 xxh3 xxh3_64 xxh3_128 md5 sha1 sha256 sha384 sha512 sm3\r\n"
+        "; theme = auto | dark | light; density = normal | compact; accent = #RRGGBB\r\n"
         "[ui]\r\n"
         "topmost=1\r\n"
         "width=520\r\n"
         "buffer_kb=4096\r\n"
+        "theme=auto\r\n"
+        "accent=#5E9BD8\r\n"
+        "density=normal\r\n"
+        "minimize_to_tray=1\r\n"
+        "fade=1\r\n"
+        "mica=1\r\n"
         "\r\n"
         "[hash]\r\n"
         "list=xxh,xxh3,md5,sha1\r\n";

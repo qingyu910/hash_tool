@@ -20,6 +20,8 @@ bool ComputeFile(const std::wstring& path,
                  std::vector<std::wstring>& results,
                  std::wstring& error,
                  uint64_t& bytesRead,
+                 std::atomic<uint64_t>* doneOut,
+                 std::atomic<uint64_t>* totalOut,
                  std::atomic<bool>* cancel,
                  HWND notifyHwnd,
                  UINT generation);
@@ -34,12 +36,16 @@ public:
 
     const std::vector<std::wstring>& Results() const { return results_; }
     const std::wstring& Error() const { return error_; }
+    uint64_t Done() const { return done_.load(std::memory_order_relaxed); }
+    uint64_t Total() const { return total_.load(std::memory_order_relaxed); }
 
 private:
     std::wstring path_;
     std::vector<AlgoDef> algos_;
     int bufferKb_;
     std::atomic<bool> cancel_{false};
+    std::atomic<uint64_t> done_{0};
+    std::atomic<uint64_t> total_{0};
     std::vector<std::wstring> results_;
     std::wstring error_;
 };

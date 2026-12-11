@@ -10,6 +10,16 @@ struct Config {
     int width = 520;
     int bufferKb = 4096;
     std::vector<std::wstring> hashList;
+
+    int theme = 0;  // 0 auto, 1 dark, 2 light
+    COLORREF accent = RGB(0x5E, 0x9B, 0xD8);
+    bool densityCompact = false;
+    bool minimizeToTray = true;
+    bool fadeIn = true;
+    bool mica = true;
+    int x = 0;
+    int y = 0;
+    bool hasPos = false;
 };
 
 std::wstring GetExeDir();

@@ -28,6 +28,8 @@ bool ComputeFile(const std::wstring& path,
                  std::vector<std::wstring>& results,
                  std::wstring& error,
                  uint64_t& bytesRead,
+                 std::atomic<uint64_t>* doneOut,
+                 std::atomic<uint64_t>* totalOut,
                  std::atomic<bool>* cancel,
                  HWND notifyHwnd,
                  UINT generation) {
@@ -62,6 +64,7 @@ bool ComputeFile(const std::wstring& path,
         return false;
     }
     const uint64_t total = (uint64_t)size.QuadPart;
+    if (totalOut) totalOut->store(total, std::memory_order_relaxed);
 
     std::vector<BYTE> buffer((size_t)bufferKb * 1024);
     uint64_t done = 0;
@@ -92,6 +95,7 @@ bool ComputeFile(const std::wstring& path,
             }
         }
         done += got;
+        if (doneOut) doneOut->store(done, std::memory_order_relaxed);
 
         if (notifyHwnd) {
             int percent = total ? (int)(done * 100 / total) : 100;
@@ -120,7 +124,8 @@ bool ComputeFile(const std::wstring& path,
 void ComputeJob::Run(HWND hwnd, UINT generation) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     uint64_t bytes = 0;
-    ComputeFile(path_, algos_, bufferKb_, results_, error_, bytes, &cancel_, hwnd, generation);
+    ComputeFile(path_, algos_, bufferKb_, results_, error_, bytes, &done_, &total_, &cancel_, hwnd,
+                generation);
     if (!cancel_.load()) {
         PostMessageW(hwnd, kMsgDone, 0, (LPARAM)generation);
     }
