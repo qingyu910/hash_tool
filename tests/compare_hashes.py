@@ -1,5 +1,8 @@
 """Regression check: compare HashTool.exe --cli output with Python hashlib / xxhash.
 
+Runs twice: default (system acceleration when available) and with
+HASHTOOL_FORCE_BUILTIN=1 to exercise the built-in fallback path.
+
 Requires Python 3.10+ with the xxhash package. Run from anywhere:
     python tests/compare_hashes.py
 """
@@ -40,8 +43,8 @@ def write_ini(work):
         f.write("\n")
 
 
-def run_exe(exe, sample):
-    proc = subprocess.run([exe, "--cli", sample], capture_output=True)
+def run_exe(exe, sample, env):
+    proc = subprocess.run([exe, "--cli", sample], capture_output=True, env=env)
     out = proc.stdout.decode("utf-8", errors="replace")
     got = {}
     for line in out.splitlines():
@@ -71,6 +74,34 @@ def compare(got, want, context):
     return failures
 
 
+def check_mode(exe, work, mode, env):
+    failures = 0
+    data = os.urandom(8 * 1024 * 1024)
+    sample = os.path.join(work, "sample_8mb.bin")
+    with open(sample, "wb") as f:
+        f.write(data)
+    code, got, out = run_exe(exe, sample, env)
+    if code != 0:
+        failures += 1
+        print(f"FAIL [{mode}] exit code {code}: {out.strip()}")
+    failures += compare(got, expected(data), f"[{mode}] 8MB")
+
+    for size in BOUNDARY_SIZES:
+        data = bytes((i * 131 + 7) & 0xFF for i in range(size))
+        sample = os.path.join(work, f"size_{size}.bin")
+        with open(sample, "wb") as f:
+            f.write(data)
+        code, got, out = run_exe(exe, sample, env)
+        if code != 0:
+            failures += 1
+            print(f"FAIL [{mode}] size={size} exit code {code}: {out.strip()}")
+        failures += compare(got, expected(data), f"[{mode}] size={size}")
+
+    if failures == 0:
+        print(f"PASS [{mode}] ({len(CASES) * (len(BOUNDARY_SIZES) + 1)} digest comparisons)")
+    return failures
+
+
 def main():
     global CASES
     if not os.path.isfile(EXE):
@@ -93,31 +124,13 @@ def main():
         write_ini(work)
 
         failures = 0
-        data = os.urandom(8 * 1024 * 1024)
-        sample = os.path.join(work, "sample_8mb.bin")
-        with open(sample, "wb") as f:
-            f.write(data)
-        code, got, out = run_exe(exe, sample)
-        if code != 0:
-            failures += 1
-            print(f"FAIL exit code {code}: {out.strip()}")
-        failures += compare(got, expected(data), "8MB")
-
-        for size in BOUNDARY_SIZES:
-            data = bytes((i * 131 + 7) & 0xFF for i in range(size))
-            sample = os.path.join(work, f"size_{size}.bin")
-            with open(sample, "wb") as f:
-                f.write(data)
-            code, got, out = run_exe(exe, sample)
-            if code != 0:
-                failures += 1
-                print(f"FAIL size={size} exit code {code}: {out.strip()}")
-            failures += compare(got, expected(data), f"size={size}")
+        failures += check_mode(exe, work, "system", None)
+        builtin_env = dict(os.environ)
+        builtin_env["HASHTOOL_FORCE_BUILTIN"] = "1"
+        failures += check_mode(exe, work, "builtin", builtin_env)
 
         if failures:
             sys.exit(1)
-        total = len(CASES) * (len(BOUNDARY_SIZES) + 1)
-        print(f"PASS ({total} digest comparisons)")
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

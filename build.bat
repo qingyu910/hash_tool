@@ -19,9 +19,9 @@ if errorlevel 1 goto :fail
 
 cl /nologo /std:c++20 /O2 /GL /MT /W4 /EHsc /DUNICODE /D_UNICODE /source-charset:utf-8 ^
     /I third_party\xxhash /Fo:build\ /Fd:build\HashTool.pdb ^
-    src\main.cpp src\config.cpp src\hash.cpp src\digest.cpp src\worker.cpp third_party\xxhash\xxhash.c ^
+    src\main.cpp src\config.cpp src\hash.cpp src\digest.cpp src\cng.cpp src\worker.cpp third_party\xxhash\xxhash.c ^
     /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF /OUT:build\HashTool.exe ^
-    build\app.res comctl32.lib comdlg32.lib shell32.lib user32.lib gdi32.lib
+    build\app.res bcrypt.lib comctl32.lib comdlg32.lib shell32.lib user32.lib gdi32.lib
 if errorlevel 1 goto :fail
 
 echo.

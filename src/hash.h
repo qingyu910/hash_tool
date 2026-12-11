@@ -14,6 +14,8 @@ struct AlgoDef {
     std::wstring name;
     std::wstring label;
     Backend backend = Backend::Xxh;
+    bool preferCng = false;
+    LPCWSTR cngAlg = nullptr;
     XxhKind xxhKind = XxhKind::Xxh64;
     int hexLen = 0;
 };

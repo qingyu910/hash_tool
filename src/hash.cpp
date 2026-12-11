@@ -3,23 +3,33 @@
 #include <cstdint>
 #include <cstdio>
 
+#include "cng.h"
 #include "digest.h"
 #include "xxhash.h"
 
 namespace {
 
 const AlgoDef kDefs[] = {
-    {L"xxh_32", L"XXH-32", Backend::Xxh, XxhKind::Xxh32, 8},
-    {L"xxh", L"XXH", Backend::Xxh, XxhKind::Xxh64, 16},
-    {L"xxh3_64", L"XXH3-64", Backend::Xxh, XxhKind::Xxh3_64, 16},
-    {L"xxh3", L"XXH3", Backend::Xxh, XxhKind::Xxh3_128, 32},
-    {L"md5", L"MD5", Backend::Md5, XxhKind::Xxh64, 32},
-    {L"sha1", L"SHA1", Backend::Sha1, XxhKind::Xxh64, 40},
-    {L"sha256", L"SHA256", Backend::Sha256, XxhKind::Xxh64, 64},
-    {L"sha384", L"SHA384", Backend::Sha384, XxhKind::Xxh64, 96},
-    {L"sha512", L"SHA512", Backend::Sha512, XxhKind::Xxh64, 128},
-    {L"sm3", L"SM3", Backend::Sm3, XxhKind::Xxh64, 64},
+    {L"xxh_32", L"XXH-32", Backend::Xxh, false, nullptr, XxhKind::Xxh32, 8},
+    {L"xxh", L"XXH", Backend::Xxh, false, nullptr, XxhKind::Xxh64, 16},
+    {L"xxh3_64", L"XXH3-64", Backend::Xxh, false, nullptr, XxhKind::Xxh3_64, 16},
+    {L"xxh3", L"XXH3", Backend::Xxh, false, nullptr, XxhKind::Xxh3_128, 32},
+    {L"md5", L"MD5", Backend::Md5, true, L"MD5", XxhKind::Xxh64, 32},
+    {L"sha1", L"SHA1", Backend::Sha1, true, L"SHA1", XxhKind::Xxh64, 40},
+    {L"sha256", L"SHA256", Backend::Sha256, true, L"SHA256", XxhKind::Xxh64, 64},
+    {L"sha384", L"SHA384", Backend::Sha384, true, L"SHA384", XxhKind::Xxh64, 96},
+    {L"sha512", L"SHA512", Backend::Sha512, true, L"SHA512", XxhKind::Xxh64, 128},
+    {L"sm3", L"SM3", Backend::Sm3, true, L"SM3", XxhKind::Xxh64, 64},
 };
+
+bool ForceBuiltin() {
+    static const bool forced = []() {
+        wchar_t value[8] = {};
+        DWORD len = GetEnvironmentVariableW(L"HASHTOOL_FORCE_BUILTIN", value, 8);
+        return len == 1 && value[0] == L'1';
+    }();
+    return forced;
+}
 
 std::wstring HexU64(uint64_t value) {
     static const wchar_t kHex[] = L"0123456789abcdef";
@@ -140,5 +150,8 @@ std::vector<AlgoDef> ResolveAlgos(const std::vector<std::wstring>& names) {
 
 std::unique_ptr<Hasher> MakeHasher(const AlgoDef& def) {
     if (def.backend == Backend::Xxh) return std::make_unique<XxhHasher>(def.xxhKind);
+    if (def.preferCng && def.cngAlg && !ForceBuiltin()) {
+        if (auto hasher = CreateCngHasher(def.cngAlg)) return hasher;
+    }
     return CreateDigestHasher(def.backend);
 }
