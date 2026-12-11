@@ -117,10 +117,11 @@ bool ComputeFile(const std::wstring& path,
     return true;
 }
 
-void ComputeJob::Run(HWND hwnd, UINT generation, std::atomic<bool>* cancel) {
+void ComputeJob::Run(HWND hwnd, UINT generation) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     uint64_t bytes = 0;
-    ComputeFile(path_, algos_, bufferKb_, results_, error_, bytes, cancel, hwnd, generation);
-    if (!cancel || !cancel->load()) {
+    ComputeFile(path_, algos_, bufferKb_, results_, error_, bytes, &cancel_, hwnd, generation);
+    if (!cancel_.load()) {
         PostMessageW(hwnd, kMsgDone, 0, (LPARAM)generation);
     }
 }

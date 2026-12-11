@@ -43,9 +43,7 @@ struct AppState {
     HFONT fontMono = nullptr;
     int dpi = 96;
     std::wstring iniPath;
-    std::thread worker;
-    std::atomic<bool> cancel{false};
-    std::unique_ptr<ComputeJob> job;
+    std::shared_ptr<ComputeJob> job;
     UINT generation = 0;
 };
 
@@ -208,15 +206,8 @@ void CreateControls(HINSTANCE instance) {
     ApplyFonts();
 }
 
-void CancelWorker() {
-    if (g_app->worker.joinable()) {
-        g_app->cancel = true;
-        g_app->worker.join();
-    }
-}
-
 void StartHash(const std::wstring& path) {
-    CancelWorker();
+    if (g_app->job) g_app->job->Cancel();
     g_app->generation++;
 
     SetWindowTextW(g_app->pathEdit, path.c_str());
@@ -229,15 +220,11 @@ void StartHash(const std::wstring& path) {
 
     if (g_app->algos.empty()) return;
 
-    g_app->cancel = false;
-    g_app->job = std::make_unique<ComputeJob>(path, g_app->algos, g_app->config.bufferKb);
+    auto job = std::make_shared<ComputeJob>(path, g_app->algos, g_app->config.bufferKb);
+    g_app->job = job;
     UINT generation = g_app->generation;
     HWND hwnd = g_app->hwnd;
-    ComputeJob* job = g_app->job.get();
-    std::atomic<bool>* cancel = &g_app->cancel;
-    g_app->worker = std::thread([hwnd, generation, job, cancel]() {
-        job->Run(hwnd, generation, cancel);
-    });
+    std::thread([job, hwnd, generation]() { job->Run(hwnd, generation); }).detach();
 }
 
 bool PickFile(std::wstring& outPath) {
@@ -306,7 +293,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
         case kMsgDone:
             if ((UINT)lParam != g_app->generation) return 0;
-            if (g_app->worker.joinable()) g_app->worker.join();
             if (!g_app->job) return 0;
             if (!g_app->job->Error().empty()) {
                 MessageBoxW(hwnd, g_app->job->Error().c_str(), kWindowTitle,
@@ -339,7 +325,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         }
 
         case WM_CLOSE:
-            CancelWorker();
+            if (g_app->job) g_app->job->Cancel();
             DestroyWindow(hwnd);
             return 0;
 
@@ -476,7 +462,7 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
         DispatchMessageW(&msg);
     }
 
-    CancelWorker();
+    if (state.job) state.job->Cancel();
     if (state.fontUi) DeleteObject(state.fontUi);
     if (state.fontMono) DeleteObject(state.fontMono);
     return 0;

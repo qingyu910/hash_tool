@@ -29,7 +29,8 @@ public:
     ComputeJob(std::wstring path, std::vector<AlgoDef> algos, int bufferKb)
         : path_(std::move(path)), algos_(std::move(algos)), bufferKb_(bufferKb) {}
 
-    void Run(HWND hwnd, UINT generation, std::atomic<bool>* cancel);
+    void Run(HWND hwnd, UINT generation);
+    void Cancel() { cancel_.store(true); }
 
     const std::vector<std::wstring>& Results() const { return results_; }
     const std::wstring& Error() const { return error_; }
@@ -38,6 +39,7 @@ private:
     std::wstring path_;
     std::vector<AlgoDef> algos_;
     int bufferKb_;
+    std::atomic<bool> cancel_{false};
     std::vector<std::wstring> results_;
     std::wstring error_;
 };
