@@ -1,0 +1,5 @@
+# History and worktree are LF; pin it so clones behave the same regardless of core.autocrlf.
+* text=auto eol=lf
+
+# build.bat is stored CRLF and cmd.exe needs it; keep its bytes verbatim.
+*.bat -text

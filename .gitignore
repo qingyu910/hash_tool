@@ -1,5 +1,4 @@
 build/
-testdata/
 *.obj
 *.res
 *.pdb
