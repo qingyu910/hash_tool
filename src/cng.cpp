@@ -5,18 +5,9 @@
 #include <cstdint>
 #include <vector>
 
-namespace {
+#include "text_util.h"
 
-std::wstring HexBytes(const BYTE* data, DWORD len) {
-    static const wchar_t kHex[] = L"0123456789abcdef";
-    std::wstring out;
-    out.reserve((size_t)len * 2);
-    for (DWORD i = 0; i < len; ++i) {
-        out.push_back(kHex[data[i] >> 4]);
-        out.push_back(kHex[data[i] & 0xF]);
-    }
-    return out;
-}
+namespace {
 
 class CngHasher final : public Hasher {
 public:
@@ -64,7 +55,7 @@ public:
             error_ = L"BCryptFinishHash failed";
             return false;
         }
-        outHex = HexBytes(digest.data(), digestLen_);
+        outHex = textutil::HexBytes(digest.data(), digestLen_);
         return true;
     }
 

@@ -1,16 +1,12 @@
 #include <windows.h>
 #include <windowsx.h>
 
-#include <algorithm>
-
 #include <commdlg.h>
 #include <dwmapi.h>
 #include <gdiplus.h>
 #include <ole2.h>
 #include <shellapi.h>
 
-#include <atomic>
-#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -22,6 +18,7 @@
 
 #include "config.h"
 #include "hash.h"
+#include "text_util.h"
 #include "worker.h"
 
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE
@@ -29,6 +26,15 @@
 #endif
 #ifndef DWMWA_BORDER_COLOR
 #define DWMWA_BORDER_COLOR 34
+#endif
+#ifndef NIN_SELECT
+#define NIN_SELECT (WM_USER + 0)
+#endif
+#ifndef NIN_KEYSELECT
+#define NIN_KEYSELECT (WM_USER + 1)
+#endif
+#ifndef NIF_SHOWTIP
+#define NIF_SHOWTIP 0x00000080
 #endif
 
 using namespace Gdiplus;
@@ -68,8 +74,7 @@ enum HitKind {
 const int kGlyphCheck = 100;
 
 struct Theme {
-    bool dark = true;
-    COLORREF bg, field, border, text, muted, accent, accentHover, accentPressed, accentText, error;
+    COLORREF bg, field, border, text, muted, accent, accentHover, accentText, error;
     COLORREF chips[4];
 };
 
@@ -77,6 +82,7 @@ struct UiLayout {
     int width = 0;
     int height = 0;
     RECT header{};
+    RECT contentClip{};
     RECT logo{};
     RECT iconClose{}, iconMin{}, iconPin{}, iconSettings{}, iconBack{};
     RECT progress{}, statusRow{};
@@ -122,6 +128,9 @@ struct AppState {
     bool edgeSession = false;
     bool dialogOpen = false;
     bool windowActive = true;
+    bool suppressNextUp = false;
+    int scrollOffset = 0;
+    int scrollMax = 0;
     int edgeSide = 0;
     RECT edgeRestoreRect{};
     RECT edgeWork{};
@@ -140,6 +149,7 @@ struct AppState {
     std::wstring iniPath;
     std::shared_ptr<ComputeJob> job;
     UINT generation = 0;
+    UINT taskbarCreatedMsg = 0;
     bool computing = false;
     int percent = 0;
     double speed = 0;
@@ -177,6 +187,7 @@ struct AppState {
 AppState* g_app = nullptr;
 
 void PositionSliver();
+void AddTrayIcon();
 
 int Scale(int value) { return MulDiv(value, g_app->dpi, 96); }
 
@@ -203,22 +214,6 @@ bool PtIn(const RECT& r, POINT pt) {
     return pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
 }
 
-int CALLBACK EnumFontProc(const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM param) {
-    *reinterpret_cast<bool*>(param) = true;
-    return 0;
-}
-
-bool FontExists(const wchar_t* face) {
-    bool found = false;
-    LOGFONTW lf = {};
-    lf.lfCharSet = DEFAULT_CHARSET;
-    wcscpy_s(lf.lfFaceName, face);
-    HDC dc = GetDC(nullptr);
-    EnumFontFamiliesExW(dc, &lf, EnumFontProc, (LPARAM)&found, 0);
-    ReleaseDC(nullptr, dc);
-    return found;
-}
-
 bool SystemUsesDark() {
     DWORD value = 1;
     DWORD size = sizeof(value);
@@ -232,36 +227,26 @@ bool SystemUsesDark() {
     return value == 0;
 }
 
-void CopyTextToClipboard(HWND owner, const std::wstring& text) {
-    if (!OpenClipboard(owner)) return;
+bool CopyTextToClipboard(HWND owner, const std::wstring& text) {
+    if (!OpenClipboard(owner)) return false;
     EmptyClipboard();
     size_t bytes = (text.size() + 1) * sizeof(wchar_t);
     HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    bool ok = false;
     if (mem) {
         void* p = GlobalLock(mem);
         if (p) {
             memcpy(p, text.c_str(), bytes);
             GlobalUnlock(mem);
+            if (SetClipboardData(CF_UNICODETEXT, mem)) {
+                ok = true;
+                mem = nullptr;
+            }
         }
-        if (!SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
+        if (mem) GlobalFree(mem);
     }
     CloseClipboard();
-}
-
-std::wstring FormatWinError(DWORD code) {
-    wchar_t* buf = nullptr;
-    DWORD n = FormatMessageW(
-        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-        nullptr, code, 0, (LPWSTR)&buf, 0, nullptr);
-    std::wstring out;
-    if (n && buf) {
-        out.assign(buf, n);
-        while (!out.empty() && (out.back() == L'\r' || out.back() == L'\n')) out.pop_back();
-    } else {
-        out = L"error " + std::to_wstring(code);
-    }
-    if (buf) LocalFree(buf);
-    return out;
+    return ok;
 }
 
 std::wstring BaseName(const std::wstring& path) {
@@ -289,7 +274,6 @@ void BuildTheme() {
     if (g_app->config.theme == 1) dark = true;
     else if (g_app->config.theme == 2) dark = false;
     else dark = SystemUsesDark();
-    t.dark = dark;
     if (dark) {
         t.bg = RGB(27, 30, 36);
         t.field = RGB(38, 42, 50);
@@ -307,7 +291,6 @@ void BuildTheme() {
     }
     t.accent = g_app->config.accent;
     t.accentHover = MixColor(t.accent, RGB(255, 255, 255), dark ? 0.18 : 0.12);
-    t.accentPressed = MixColor(t.accent, RGB(0, 0, 0), 0.18);
     t.accentText = RGB(255, 255, 255);
     t.chips[0] = RGB(127, 184, 232);
     t.chips[1] = RGB(143, 211, 182);
@@ -340,11 +323,10 @@ void CreateFonts() {
     g_app->fontUi = make(9, FW_NORMAL, L"Microsoft YaHei UI");
     g_app->fontTitle = make(10, FW_SEMIBOLD, L"Microsoft YaHei UI");
     g_app->fontLabel = make(9, FW_SEMIBOLD, L"Microsoft YaHei UI");
-    const wchar_t* mono = FontExists(L"Cascadia Mono") ? L"Cascadia Mono" : L"Consolas";
     g_app->fontMono = CreateFontW(-MulDiv(10, g_app->dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE,
                                   FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                                   CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN,
-                                  mono);
+                                  L"Consolas");
 }
 
 void DeleteFonts() {
@@ -355,18 +337,9 @@ void DeleteFonts() {
     g_app->fontUi = g_app->fontTitle = g_app->fontLabel = g_app->fontMono = nullptr;
 }
 
-int TextWidth(HFONT font, const std::wstring& text) {
-    HDC dc = GetDC(g_app->hwnd);
-    HGDIOBJ old = SelectObject(dc, font);
-    SIZE size = {};
-    GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &size);
-    SelectObject(dc, old);
-    ReleaseDC(g_app->hwnd, dc);
-    return size.cx;
-}
-
 void DrawTextGdi(HDC dc, HFONT font, COLORREF color, const std::wstring& text, RECT rc,
                  UINT flags) {
+    flags |= DT_NOPREFIX;
     HGDIOBJ old = SelectObject(dc, font);
     SetTextColor(dc, color);
     SetBkMode(dc, TRANSPARENT);
@@ -412,7 +385,7 @@ int DesiredHeight() {
     } else {
         h += m.listGap;
         h += 3 * secH;
-        h += 14 * rowH;
+        h += (4 + (int)g_app->settings.size()) * rowH;
     }
     h += m.footerGap + m.footerH + m.bottomPad;
     return h;
@@ -428,6 +401,7 @@ void ComputeLayout() {
     L.height = rc.bottom;
 
     L.header = {0, 0, rc.right, m.headerH};
+    L.contentClip = {0, m.headerH, rc.right, rc.bottom};
     L.logo = {m.pad, m.logoTop, m.pad + m.logoSize, m.logoTop + m.logoSize};
 
     int s = m.iconSz;
@@ -448,7 +422,7 @@ void ComputeLayout() {
         L.iconSettings = {};
     }
 
-    int contentTop = m.headerH;
+    int contentTop = m.headerH - g_app->scrollOffset;
     if (!g_app->settingsPage) {
         L.progress = {m.pad, contentTop + m.barTopGap, rc.right - m.pad,
                       contentTop + m.barTopGap + m.barH};
@@ -525,16 +499,42 @@ void ComputeLayout() {
             yy += rowH;
         }
         L.footer = {m.pad, yy + m.footerGap, right, yy + m.footerGap + m.footerH};
-        L.resetBtn = {L.footer.right - Scale(76), L.footer.top + Scale(2), L.footer.right,
+        L.resetBtn = {L.footer.right - Scale(90), L.footer.top + Scale(2), L.footer.right,
                       L.footer.bottom - Scale(2)};
     }
     g_app->layout = L;
 }
 
+int WorkAreaMaxHeight() {
+    if (!g_app->hwnd) return 0;
+    MONITORINFO mi = {sizeof(mi)};
+    HMONITOR mon = MonitorFromWindow(g_app->hwnd, MONITOR_DEFAULTTONEAREST);
+    if (!GetMonitorInfoW(mon, &mi)) return 0;
+    int height = mi.rcWork.bottom - mi.rcWork.top;
+    int margin = Scale(8);
+    if (height > margin * 2) height -= margin;
+    return height;
+}
+
+int TargetWindowHeight() {
+    int desired = DesiredHeight();
+    int maxHeight = WorkAreaMaxHeight();
+    if (maxHeight > 0 && desired > maxHeight) return maxHeight;
+    return desired;
+}
+
+void ClampScroll() {
+    if (g_app->scrollOffset < 0) g_app->scrollOffset = 0;
+    if (g_app->scrollOffset > g_app->scrollMax) g_app->scrollOffset = g_app->scrollMax;
+}
+
 void ResizeToContent() {
     if (!g_app->hwnd) return;
     int width = Scale(g_app->windowWidth96);
-    int height = DesiredHeight();
+    int desired = DesiredHeight();
+    int height = TargetWindowHeight();
+    g_app->scrollMax = desired > height ? desired - height : 0;
+    ClampScroll();
     SetWindowPos(g_app->hwnd, nullptr, 0, 0, width, height,
                  SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     ComputeLayout();
@@ -561,42 +561,80 @@ void BuildSettingsList() {
     static const wchar_t* kOrder[] = {L"xxh",  L"xxh_32", L"xxh3",   L"xxh3_64", L"md5",
                                       L"sha1", L"sha256", L"sha384", L"sha512",  L"sm3"};
     g_app->settings.clear();
-    for (const wchar_t* name : kOrder) {
-        const AlgoDef* def = nullptr;
-        for (const auto& d : AllAlgoDefs()) {
-            if (d.name == name) {
-                def = &d;
-                break;
-            }
+    auto add = [&](const AlgoDef& def) {
+        for (const auto& existing : g_app->settings) {
+            if (existing.def.name == def.name) return;
         }
-        if (!def) continue;
         bool on = false;
         for (const auto& a : g_app->algos) {
-            if (a.name == def->name) {
+            if (a.name == def.name) {
                 on = true;
                 break;
             }
         }
         SettingItem item;
-        item.def = *def;
+        item.def = def;
         item.on = on;
         g_app->settings.push_back(item);
+    };
+    for (const wchar_t* name : kOrder) {
+        for (const auto& d : AllAlgoDefs()) {
+            if (d.name == name) {
+                add(d);
+                break;
+            }
+        }
     }
+    for (const auto& d : AllAlgoDefs()) add(d);
+}
+
+bool SettingEnabled(const std::wstring& name) {
+    for (const auto& item : g_app->settings) {
+        if (item.def.name == name) return item.on;
+    }
+    return false;
 }
 
 void ApplySettingsFromItems() {
     std::vector<std::wstring> names;
-    std::wstring list;
+    for (const auto& algo : g_app->algos) {
+        if (SettingEnabled(algo.name)) names.push_back(algo.name);
+    }
     for (const auto& item : g_app->settings) {
         if (!item.on) continue;
-        names.push_back(item.def.name);
-        if (!list.empty()) list += L',';
-        list += item.def.name;
+        bool present = false;
+        for (const auto& name : names) {
+            if (name == item.def.name) {
+                present = true;
+                break;
+            }
+        }
+        if (!present) names.push_back(item.def.name);
+    }
+
+    std::wstring list;
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (i > 0) list += L',';
+        list += names[i];
     }
     WritePrivateProfileStringW(L"hash", L"list", list.c_str(), g_app->iniPath.c_str());
     g_app->config.hashList = names;
+
+    std::vector<std::wstring> oldResults = g_app->results;
+    std::vector<AlgoDef> oldAlgos = g_app->algos;
     g_app->algos = ResolveAlgos(names);
-    g_app->results.assign(g_app->algos.size(), L"");
+    std::vector<std::wstring> next(g_app->algos.size());
+    if (!g_app->computing) {
+        for (size_t i = 0; i < g_app->algos.size(); ++i) {
+            for (size_t j = 0; j < oldAlgos.size() && j < oldResults.size(); ++j) {
+                if (oldAlgos[j].name == g_app->algos[i].name) {
+                    next[i] = oldResults[j];
+                    break;
+                }
+            }
+        }
+    }
+    g_app->results = next;
     if (g_app->computing) {
         if (g_app->job) g_app->job->Cancel();
         g_app->generation++;
@@ -617,6 +655,7 @@ void EnterSettings() {
     g_app->hoverKind = kNone;
     g_app->hoverIndex = -1;
     g_app->hoverRow = -1;
+    g_app->scrollOffset = 0;
     ResizeToContent();
     InvalidateRect(g_app->hwnd, nullptr, FALSE);
 }
@@ -626,6 +665,7 @@ void LeaveSettings() {
     g_app->hoverKind = kNone;
     g_app->hoverIndex = -1;
     g_app->hoverRow = -1;
+    g_app->scrollOffset = 0;
     ResizeToContent();
     InvalidateRect(g_app->hwnd, nullptr, FALSE);
 }
@@ -734,7 +774,10 @@ void CopyRow(int index) {
         SetTransient(L"该算法尚无结果", true, 1600);
         return;
     }
-    CopyTextToClipboard(g_app->hwnd, value);
+    if (!CopyTextToClipboard(g_app->hwnd, value)) {
+        SetTransient(L"复制失败（剪贴板被占用）", true, 2000);
+        return;
+    }
     g_app->copyFlashRow = index;
     g_app->copyFlashUntil = GetTickCount64() + 1200;
     SetTransient(L"已复制 " + g_app->algos[(size_t)index].label, false, 1500);
@@ -747,7 +790,7 @@ void UndoRename() {
         return;
     }
     if (!MoveFileW(g_app->undoNew.c_str(), g_app->undoOld.c_str())) {
-        SetTransient(L"撤销失败: " + FormatWinError(GetLastError()), true, 2400);
+        SetTransient(L"撤销失败: " + textutil::FormatWinError(GetLastError()), true, 2400);
         return;
     }
     g_app->currentPath = g_app->undoOld;
@@ -782,7 +825,7 @@ void RenameRow(int index) {
         return;
     }
     if (!MoveFileW(g_app->currentPath.c_str(), target.c_str())) {
-        SetTransient(L"重命名失败: " + FormatWinError(GetLastError()), true, 2600);
+        SetTransient(L"重命名失败: " + textutil::FormatWinError(GetLastError()), true, 2600);
         return;
     }
     g_app->undoOld = g_app->currentPath;
@@ -828,6 +871,7 @@ void StartHash(const std::wstring& path) {
     ClearTransient();
     QueryFileSize(path);
     if (g_app->settingsPage) LeaveSettings();
+    g_app->scrollOffset = 0;
     if (g_app->algos.empty()) {
         g_app->computing = false;
         g_app->baseStatus = L"没有启用的算法";
@@ -841,7 +885,13 @@ void StartHash(const std::wstring& path) {
     g_app->job = job;
     UINT generation = g_app->generation;
     HWND hwnd = g_app->hwnd;
-    std::thread([job, hwnd, generation]() { job->Run(hwnd, generation); }).detach();
+    try {
+        std::thread([job, hwnd, generation]() { job->Run(hwnd, generation); }).detach();
+    } catch (const std::exception&) {
+        g_app->computing = false;
+        g_app->baseStatus = L"无法创建计算线程";
+        g_app->baseError = true;
+    }
     InvalidateRect(g_app->hwnd, nullptr, FALSE);
 }
 
@@ -857,10 +907,28 @@ void CancelCurrent() {
     InvalidateRect(g_app->hwnd, nullptr, FALSE);
 }
 
+void PersistEdgeState() {
+    if (g_app->iniPath.empty()) return;
+    int side = g_app->edgeSide;
+    if (side != kEdgeLeft && side != kEdgeRight) side = kEdgeRight;
+    g_app->config.edgeCollapsed = g_app->edgeCollapsed;
+    g_app->config.edgeSide = side;
+    WritePrivateProfileStringW(L"ui", L"edge", g_app->edgeCollapsed ? L"1" : L"0",
+                               g_app->iniPath.c_str());
+    WritePrivateProfileStringW(L"ui", L"edge_side", side == kEdgeLeft ? L"left" : L"right",
+                               g_app->iniPath.c_str());
+}
+
 void SavePlacement() {
     if (!g_app->hwnd) return;
+    PersistEdgeState();
     RECT wr = {};
-    GetWindowRect(g_app->hwnd, &wr);
+    WINDOWPLACEMENT wp = {sizeof(wp)};
+    if (GetWindowPlacement(g_app->hwnd, &wp)) {
+        wr = wp.rcNormalPosition;
+    } else {
+        GetWindowRect(g_app->hwnd, &wr);
+    }
     std::wstring ini = g_app->iniPath;
     auto write = [&](const wchar_t* key, const std::wstring& value) {
         WritePrivateProfileStringW(L"ui", key, value.c_str(), ini.c_str());
@@ -926,6 +994,7 @@ void RestoreFromEdge() {
     g_app->edgeCollapsed = false;
     g_app->edgeSession = true;
     g_app->windowActive = true;
+    PersistEdgeState();
     g_app->sliverHover = false;
     g_app->sliverWide = false;
     ShowWindow(g_app->sliver, SW_HIDE);
@@ -949,6 +1018,7 @@ void RestoreFromEdge() {
     RECT cr = {};
     GetClientRect(g_app->hwnd, &cr);
     g_app->windowWidth96 = MulDiv(cr.right, 96, g_app->dpi);
+    g_app->scrollOffset = 0;
     ResizeToContent();
     ComputeLayout();
     InvalidateRect(g_app->hwnd, nullptr, FALSE);
@@ -960,6 +1030,7 @@ void CollapseToEdge() {
     g_app->windowActive = false;
     g_app->sliverHover = false;
     g_app->sliverWide = false;
+    PersistEdgeState();
     ShowWindow(g_app->hwnd, SW_HIDE);
     PositionSliver();
     ShowWindow(g_app->sliver, SW_SHOWNA);
@@ -1042,6 +1113,18 @@ LRESULT CALLBACK SliverProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case WM_SETCURSOR:
             SetCursor(LoadCursorW(nullptr, IDC_HAND));
             return TRUE;
+        case WM_DPICHANGED: {
+            if (!g_app->edgeCollapsed) break;
+            g_app->dpi = HIWORD(wParam);
+            DeleteFonts();
+            CreateFonts();
+            MONITORINFO mi = {sizeof(mi)};
+            HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if (GetMonitorInfoW(mon, &mi)) g_app->edgeWork = mi.rcWork;
+            PositionSliver();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         case WM_LBUTTONUP:
             RestoreFromEdge();
             return 0;
@@ -1070,7 +1153,7 @@ void RestoreFromTray() {
         return;
     }
     g_app->windowActive = true;
-    ShowWindow(g_app->hwnd, SW_SHOW);
+    ShowWindow(g_app->hwnd, IsIconic(g_app->hwnd) ? SW_RESTORE : SW_SHOW);
     SetForegroundWindow(g_app->hwnd);
 }
 
@@ -1080,7 +1163,7 @@ void AddTrayIcon() {
     data.cbSize = sizeof(data);
     data.hWnd = g_app->hwnd;
     data.uID = 1;
-    data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
     data.uCallbackMessage = kMsgTray;
     data.hIcon = g_app->trayIcon;
     wcscpy_s(data.szTip, kWindowTitle);
@@ -1111,7 +1194,7 @@ void ShowTrayHint() {
     data.uFlags = NIF_INFO;
     data.dwInfoFlags = NIIF_INFO;
     wcscpy_s(data.szInfoTitle, kWindowTitle);
-    wcscpy_s(data.szInfo, L"已最小化到托盘，拖入文件到托盘图标可直接计算");
+    wcscpy_s(data.szInfo, L"已最小化到托盘，点击托盘图标恢复");
     Shell_NotifyIconW(NIM_MODIFY, &data);
 }
 
@@ -1123,16 +1206,60 @@ void HideToTray() {
 }
 
 void ShowTrayMenu() {
-    SetForegroundWindow(g_app->hwnd);
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, kTrayShow, L"显示主窗口");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kTrayExit, L"退出");
     POINT pt = {};
     GetCursorPos(&pt);
-    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_app->hwnd,
-                             nullptr);
+    UINT align = TPM_BOTTOMALIGN;
+    MONITORINFO mi = {sizeof(mi)};
+    if (GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mi)) {
+        LONG bottomLimit = mi.rcWork.bottom;
+        HWND under = WindowFromPoint(pt);
+        if (under) {
+            HWND root = GetAncestor(under, GA_ROOT);
+            if (!root) root = under;
+            wchar_t cls[64] = {};
+            GetClassNameW(root, cls, 64);
+            if (wcscmp(cls, L"Shell_TrayWnd") == 0 || wcsstr(cls, L"Overflow") != nullptr) {
+                RECT ur = {};
+                if (GetWindowRect(root, &ur) && ur.top < bottomLimit) bottomLimit = ur.top;
+            }
+        }
+        if (pt.y > bottomLimit) {
+            pt.y = bottomLimit;
+            align = TPM_BOTTOMALIGN;
+        } else if (pt.y < mi.rcWork.top) {
+            pt.y = mi.rcWork.top;
+            align = TPM_TOPALIGN;
+        }
+        if (pt.x < mi.rcWork.left) pt.x = mi.rcWork.left;
+        if (pt.x > mi.rcWork.right) pt.x = mi.rcWork.right;
+    }
+    bool wasHidden = !IsWindowVisible(g_app->hwnd);
+    LONG_PTR oldEx = 0;
+    if (wasHidden) {
+        oldEx = GetWindowLongPtrW(g_app->hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(g_app->hwnd, GWL_EXSTYLE, oldEx | WS_EX_LAYERED);
+        SetLayeredWindowAttributes(g_app->hwnd, 0, 0, LWA_ALPHA);
+        ShowWindow(g_app->hwnd, SW_SHOWNA);
+    }
+    SetForegroundWindow(g_app->hwnd);
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | align, pt.x, pt.y, 0,
+                             g_app->hwnd, nullptr);
+    if (wasHidden) {
+        ShowWindow(g_app->hwnd, SW_HIDE);
+        SetWindowLongPtrW(g_app->hwnd, GWL_EXSTYLE, oldEx);
+    }
     DestroyMenu(menu);
+    if (g_app->trayAdded) {
+        NOTIFYICONDATAW focus = {};
+        focus.cbSize = sizeof(focus);
+        focus.hWnd = g_app->hwnd;
+        focus.uID = 1;
+        Shell_NotifyIconW(NIM_SETFOCUS, &focus);
+    }
     if (cmd == kTrayShow) RestoreFromTray();
     else if (cmd == kTrayExit) PostMessageW(g_app->hwnd, WM_CLOSE, 0, 0);
 }
@@ -1145,6 +1272,7 @@ Hit HitTestAt(POINT pt) {
     if (!g_app->settingsPage) {
         if (PtIn(L.iconPin, pt)) return {kPin, -1};
         if (PtIn(L.iconSettings, pt)) return {kSettings, -1};
+        if (!PtIn(L.contentClip, pt)) return {};
         for (size_t i = 0; i < L.copyBtns.size(); ++i) {
             if (PtIn(L.copyBtns[i], pt)) return {kCopy, (int)i};
             if (PtIn(L.renameBtns[i], pt)) return {kRename, (int)i};
@@ -1152,6 +1280,7 @@ Hit HitTestAt(POINT pt) {
         if (UndoActive() && PtIn(L.undoBtn, pt)) return {kUndo, -1};
     } else {
         if (PtIn(L.iconBack, pt)) return {kBack, -1};
+        if (!PtIn(L.contentClip, pt)) return {};
         if (PtIn(L.themeAuto, pt)) return {kTheme, 0};
         if (PtIn(L.themeDark, pt)) return {kTheme, 1};
         if (PtIn(L.themeLight, pt)) return {kTheme, 2};
@@ -1173,6 +1302,7 @@ Hit HitTestAt(POINT pt) {
 
 int RowAt(POINT pt) {
     if (g_app->settingsPage) return -1;
+    if (!PtIn(g_app->layout.contentClip, pt)) return -1;
     const auto& rows = g_app->layout.rows;
     for (size_t i = 0; i < rows.size(); ++i) {
         if (PtIn(rows[i], pt)) return (int)i;
@@ -1355,6 +1485,8 @@ void PaintTo(HDC hdc) {
             g.FillPath(&brush, &path);
         }
 
+        g.SetClip(RectF(0.0f, (float)m.headerH, (float)width, (float)(height - m.headerH)));
+
         if (!g_app->settingsPage) {
             // progress track and fill
             float px = (float)L.progress.left;
@@ -1365,9 +1497,11 @@ void PaintTo(HDC hdc) {
             FillRound(g, px, py, pw, ph, radius, Gc(t.field));
             StrokeRound(g, px + 0.5f, py + 0.5f, pw - 1, ph - 1, radius, Gc(t.border), 1.0f);
             int percent = g_app->percent;
+            if (percent > 100) percent = 100;
             if (percent > 0) {
                 float fillW = pw * percent / 100.0f;
                 if (fillW < ph) fillW = ph;
+                if (fillW > pw) fillW = pw;
                 FillRound(g, px, py, fillW, ph, radius, Gc(t.accent));
             }
             // rows
@@ -1496,6 +1630,24 @@ void PaintTo(HDC hdc) {
             }
         }
 
+        if (g_app->scrollMax > 0) {
+            float trackW = (float)Scale(3);
+            float trackX = (float)width - trackW - (float)Scale(3);
+            float trackTop = (float)m.headerH + (float)Scale(6);
+            float trackH = (float)(height - m.headerH) - (float)Scale(12);
+            int fullHeight = height + g_app->scrollMax;
+            float thumbH = trackH * (float)height / (float)fullHeight;
+            if (thumbH < (float)Scale(24)) thumbH = (float)Scale(24);
+            if (thumbH > trackH) thumbH = trackH;
+            float ratio = g_app->scrollMax > 0
+                              ? (float)g_app->scrollOffset / (float)g_app->scrollMax
+                              : 0.0f;
+            float thumbY = trackTop + (trackH - thumbH) * ratio;
+            FillRound(g, trackX, trackTop, trackW, trackH, trackW / 2.0f,
+                      Gc(MixColor(t.field, t.border, 0.35)));
+            FillRound(g, trackX, thumbY, trackW, thumbH, trackW / 2.0f, Gc(t.muted));
+        }
+        g.ResetClip();
         if (g_app->dragHot) {
             GraphicsPath path;
             AddRoundRect(path, 2.0f, 2.0f, (float)(width - 4), (float)(height - 4),
@@ -1506,6 +1658,9 @@ void PaintTo(HDC hdc) {
     }
 
     // GDI text
+    RECT logoText = L.logo;
+    DrawTextGdi(mem, g_app->fontTitle, RGB(14, 19, 26), L"#", logoText,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     if (!g_app->settingsPage) {
         // header title/sub
         std::wstring title = g_app->currentPath.empty() ? L"拖入文件开始计算"
@@ -1524,6 +1679,9 @@ void PaintTo(HDC hdc) {
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         DrawTextGdi(mem, g_app->fontUi, t.muted, sub, subRect,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        int saved = SaveDC(mem);
+        IntersectClipRect(mem, 0, m.headerH, width, height);
 
         // effective status
         bool transientActive = !g_app->transient.empty() && now < g_app->transientUntil;
@@ -1580,10 +1738,13 @@ void PaintTo(HDC hdc) {
                         g_app->hoverKind == kUndo ? t.accentHover : t.accent, L"撤销",
                         L.undoBtn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         } else {
-            std::wstring hint = L"拖入文件到窗口或托盘 · Esc 取消";
+            std::wstring hint = g_app->computing
+                                    ? L"计算中 · Esc 取消"
+                                    : L"拖入文件 · Ctrl+O 选择 · 双击结果复制";
             DrawTextGdi(mem, g_app->fontUi, t.muted, hint, L.footer,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
+        RestoreDC(mem, saved);
     } else {
         std::wstring title = L"算法设置";
         wchar_t sub[64];
@@ -1595,6 +1756,9 @@ void PaintTo(HDC hdc) {
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         DrawTextGdi(mem, g_app->fontUi, t.muted, sub, subRect,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        int saved = SaveDC(mem);
+        IntersectClipRect(mem, 0, m.headerH, width, height);
 
         auto sectionText = [&](const RECT& r, const wchar_t* text) {
             RECT tr = r;
@@ -1654,13 +1818,13 @@ void PaintTo(HDC hdc) {
             DrawTextGdi(mem, g_app->fontLabel, t.text, g_app->settings[i].def.label, labelRect,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             wchar_t hint[32];
-            swprintf_s(hint, L"%d 位", g_app->settings[i].def.hexLen);
+            swprintf_s(hint, L"%d 字符", g_app->settings[i].def.hexLen);
             RECT hintRect = {m.pad + Scale(96), row.top, L.switches[i].left - Scale(8),
                              row.bottom};
             DrawTextGdi(mem, g_app->fontUi, t.muted, hint, hintRect,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
-        std::wstring hint = L"调整立即写入 ini · 恢复默认重置全部";
+        std::wstring hint = L"调整立即写入 ini · 只重置本页";
         RECT hintRect = {L.footer.left, L.footer.top, L.resetBtn.left - Scale(6), L.footer.bottom};
         DrawTextGdi(mem, g_app->fontUi, t.muted, hint, hintRect,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -1668,14 +1832,10 @@ void PaintTo(HDC hdc) {
         resetText.left += Scale(4);
         resetText.right -= Scale(4);
         DrawTextGdi(mem, g_app->fontUi,
-                    g_app->hoverKind == kReset ? t.text : t.accent, L"恢复默认", resetText,
+                    g_app->hoverKind == kReset ? t.text : t.accent, L"恢复本页默认", resetText,
                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        RestoreDC(mem, saved);
     }
-
-    // logo glyph
-    RECT logoText = L.logo;
-    DrawTextGdi(mem, g_app->fontTitle, RGB(14, 19, 26), L"#", logoText,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     BitBlt(hdc, 0, 0, width, height, mem, 0, 0, SRCCOPY);
     SelectObject(mem, oldBmp);
@@ -1751,12 +1911,12 @@ public:
         return E_NOINTERFACE;
     }
 
-    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&refs_); }
 
     ULONG STDMETHODCALLTYPE Release() override {
-        ULONG refs = --refs_;
+        LONG refs = InterlockedDecrement(&refs_);
         if (refs == 0) delete this;
-        return refs;
+        return (ULONG)refs;
     }
 
     HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* data, DWORD, POINTL, DWORD* effect) override {
@@ -1822,7 +1982,7 @@ private:
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
-    ULONG refs_ = 1;
+    LONG refs_ = 1;
     HWND hwnd_;
     bool sliver_ = false;
     std::function<void()> onRestore_;
@@ -1848,6 +2008,11 @@ bool PickFile(std::wstring& outPath) {
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message != 0 && message == g_app->taskbarCreatedMsg) {
+        g_app->trayAdded = false;
+        AddTrayIcon();
+        return 0;
+    }
     switch (message) {
         case WM_NCCREATE:
             g_app->hwnd = hwnd;
@@ -1883,6 +2048,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 if (width96 < 380) width96 = 380;
                 if (width96 > 1000) width96 = 1000;
                 g_app->windowWidth96 = width96;
+                int desired = DesiredHeight();
+                g_app->scrollMax = desired > rc.bottom ? desired - rc.bottom : 0;
+                ClampScroll();
                 ComputeLayout();
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
@@ -1892,7 +2060,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             MINMAXINFO* info = (MINMAXINFO*)lParam;
             info->ptMinTrackSize.x = Scale(380);
             info->ptMaxTrackSize.x = Scale(1000);
-            int height = DesiredHeight();
+            int height = TargetWindowHeight();
             info->ptMinTrackSize.y = height;
             info->ptMaxTrackSize.y = height;
             return 0;
@@ -1920,6 +2088,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             return 0;
 
         case WM_EXITSIZEMOVE:
+            ResizeToContent();
             CheckEdgeCollapse();
             return 0;
 
@@ -1980,12 +2149,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             return 0;
 
         case WM_LBUTTONUP: {
+            if (g_app->suppressNextUp) {
+                g_app->suppressNextUp = false;
+                return 0;
+            }
             if (g_app->dragging) {
                 g_app->dragging = false;
                 ReleaseCapture();
                 bool moved = g_app->dragMoved;
                 g_app->dragMoved = false;
-                if (moved) CheckEdgeCollapse();
+                if (moved) {
+                    ResizeToContent();
+                    CheckEdgeCollapse();
+                }
                 return 0;
             }
             POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -1995,6 +2171,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
         case WM_LBUTTONDBLCLK: {
             POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            Hit hit = HitTestAt(pt);
+            if (hit.kind != kNone) {
+                g_app->suppressNextUp = true;
+                return 0;
+            }
             int row = RowAt(pt);
             if (row >= 0) {
                 CopyRow(row);
@@ -2005,7 +2186,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
         case WM_COMMAND: {
             int id = LOWORD(wParam);
-            if (id == kCmdOpen || id == 1000) {
+            if (id == kCmdOpen) {
                 std::wstring path;
                 if (PickFile(path)) StartHash(path);
                 return 0;
@@ -2055,8 +2236,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 }
                 g_app->percent = 100;
                 uint64_t total = job->Total();
-                if (total) {
-                    g_app->fileSize = total;
+                uint64_t bytes = job->Done();
+                if (total || bytes) {
+                    g_app->fileSize = bytes;
                     g_app->hasSize = true;
                 }
                 double seconds = (GetTickCount64() - g_app->startTick) / 1000.0;
@@ -2076,15 +2258,36 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
         case kMsgTray: {
             switch (LOWORD(lParam)) {
+                case NIN_SELECT:
+                case NIN_KEYSELECT:
                 case WM_LBUTTONUP:
                 case WM_LBUTTONDBLCLK:
                     RestoreFromTray();
                     break;
+                case WM_CONTEXTMENU:
                 case WM_RBUTTONUP:
                     ShowTrayMenu();
                     break;
             }
             return 0;
+        }
+
+        case WM_MOUSEWHEEL: {
+            if (g_app->uiReady && g_app->scrollMax > 0) {
+                int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                int lines = delta / WHEEL_DELTA;
+                if (lines == 0) lines = delta > 0 ? 1 : -1;
+                int step = Scale(34) * 3;
+                g_app->scrollOffset -= lines * step;
+                ClampScroll();
+                g_app->hoverKind = kNone;
+                g_app->hoverIndex = -1;
+                g_app->hoverRow = -1;
+                ComputeLayout();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
         }
 
         case WM_TIMER:
@@ -2108,11 +2311,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                         g_app->lastBytes = done;
                         g_app->lastTick = now;
                     }
-                    if (total) g_app->percent = (int)(done * 100 / total);
+                    uint64_t shownDone = (total && done > total) ? total : done;
+                    if (total) g_app->percent = (int)(shownDone * 100 / total);
                     wchar_t buf[220];
                     if (total) {
-                        double eta =
-                            g_app->speed > 1.0 ? (double)(total - done) / g_app->speed : 0.0;
+                        double eta = (total > shownDone && g_app->speed > 1.0)
+                                         ? (double)(total - shownDone) / g_app->speed
+                                         : 0.0;
                         swprintf_s(buf, L"计算中 %d%% · %.1f MB/s · 剩余 %.0f 秒",
                                    g_app->percent, g_app->speed / 1048576.0, eta);
                     } else {
@@ -2152,10 +2357,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             g_app->dpi = HIWORD(wParam);
             DeleteFonts();
             CreateFonts();
-            ResizeToContent();
             RECT* suggested = (RECT*)lParam;
             SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, 0, 0,
                          SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            g_app->scrollOffset = 0;
+            ResizeToContent();
+            if (g_app->edgeCollapsed && g_app->sliver) {
+                MONITORINFO mi = {sizeof(mi)};
+                HMONITOR mon = MonitorFromRect(&g_app->edgeRestoreRect, MONITOR_DEFAULTTONEAREST);
+                if (GetMonitorInfoW(mon, &mi)) g_app->edgeWork = mi.rcWork;
+                PositionSliver();
+            }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
@@ -2221,11 +2433,21 @@ int RunCli(const Config& config, const std::wstring& file) {
     };
 
     std::vector<AlgoDef> algos = ResolveAlgos(config.hashList);
+    if (algos.empty()) {
+        emit("# error=no algorithms\r\n");
+        return 1;
+    }
     std::vector<std::wstring> results;
     std::wstring error;
     uint64_t bytes = 0;
     bool ok = ComputeFile(file, algos, config.bufferKb, results, error, bytes, nullptr, nullptr,
                           nullptr, nullptr, 0);
+    UINT oldCp = 0;
+    DWORD consoleMode = 0;
+    if (out && out != INVALID_HANDLE_VALUE && GetConsoleMode(out, &consoleMode)) {
+        oldCp = GetConsoleOutputCP();
+        SetConsoleOutputCP(CP_UTF8);
+    }
     if (ok) {
         for (size_t i = 0; i < algos.size() && i < results.size(); ++i) {
             emit(ToUtf8(algos[i].label) + "\t" + ToUtf8(results[i]) + "\r\n");
@@ -2234,6 +2456,7 @@ int RunCli(const Config& config, const std::wstring& file) {
     } else {
         emit("# error=" + ToUtf8(error) + "\r\n");
     }
+    if (oldCp) SetConsoleOutputCP(oldCp);
     return ok ? 0 : 1;
 }
 
@@ -2248,9 +2471,9 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
     state.iniPath = GetExeDir() + L"\\hash_tool.ini";
     state.config = LoadConfig(state.iniPath);
 
-    if (argc >= 2 && _wcsicmp(argv[1], L"--cli") == 0) {
+    if (argv && argc >= 2 && _wcsicmp(argv[1], L"--cli") == 0) {
         int code = 2;
-        if (argc >= 3) code = RunCli(state.config, argv[2]);
+        if (argc == 3) code = RunCli(state.config, argv[2]);
         else if (HANDLE h = GetStdHandle(STD_ERROR_HANDLE); h && h != INVALID_HANDLE_VALUE) {
             const char usage[] = "usage: HashTool.exe --cli <file>\r\n";
             DWORD written = 0;
@@ -2259,8 +2482,11 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
         LocalFree(argv);
         return code;
     }
+    std::wstring startupFile;
+    if (argv && argc >= 2 && argv[1] && argv[1][0]) startupFile = argv[1];
     LocalFree(argv);
 
+    state.taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
     WriteDefaultConfigIfMissing(state.iniPath);
     state.algos = ResolveAlgos(state.config.hashList);
     state.topmost = state.config.topmost;
@@ -2280,7 +2506,7 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
     state.trayIcon = (HICON)LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, 0);
 
     WNDCLASSEXW wc = {sizeof(wc)};
-    wc.style = CS_DROPSHADOW;
+    wc.style = CS_DROPSHADOW | CS_DBLCLKS;
     wc.lpfnWndProc = WndProc;
     wc.hInstance = instance;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
@@ -2329,6 +2555,7 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
         if (y + winH > mi.rcWork.bottom) y = mi.rcWork.bottom - winH;
     }
     SetWindowPos(hwnd, nullptr, x, y, winW, winH, SWP_NOZORDER | SWP_NOACTIVATE);
+    ResizeToContent();
 
     if (state.topmost) ApplyTopmost(hwnd);
 
@@ -2363,12 +2590,39 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
 
     SetTimer(hwnd, kTimerTick, 120, nullptr);
 
-    if (state.config.fadeIn) {
-        AnimateWindow(hwnd, 140, AW_BLEND | AW_ACTIVATE);
+    bool startCollapsed = state.config.edgeCollapsed && startupFile.empty() && state.sliver != nullptr;
+    if (startCollapsed) {
+        GetWindowRect(hwnd, &wr);
+        HMONITOR mon = MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST);
+        int side = state.config.edgeSide;
+        if (GetMonitorInfoW(mon, &mi)) {
+            state.edgeWork = mi.rcWork;
+            if (side != kEdgeLeft && side != kEdgeRight) {
+                int leftDist = wr.left - mi.rcWork.left;
+                int rightDist = mi.rcWork.right - wr.right;
+                side = leftDist <= rightDist ? kEdgeLeft : kEdgeRight;
+            }
+        } else if (side != kEdgeLeft && side != kEdgeRight) {
+            side = kEdgeRight;
+        }
+        state.edgeSide = side;
+        state.edgeRestoreRect = wr;
+        CollapseToEdge();
+        if (state.sliver) UpdateWindow(state.sliver);
     } else {
-        ShowWindow(hwnd, SW_SHOW);
+        if (state.config.edgeCollapsed) {
+            state.edgeCollapsed = false;
+            state.edgeSession = false;
+            PersistEdgeState();
+        }
+        bool shown = false;
+        if (state.config.fadeIn) {
+            shown = AnimateWindow(hwnd, 140, AW_BLEND | AW_ACTIVATE) != FALSE;
+        }
+        if (!shown) ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
     }
-    UpdateWindow(hwnd);
+    if (!startupFile.empty()) StartHash(startupFile);
 
     MSG msg = {};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

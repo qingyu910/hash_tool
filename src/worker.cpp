@@ -1,26 +1,6 @@
 #include "worker.h"
 
-#include <memory>
-
-namespace {
-
-std::wstring FormatWinError(DWORD code) {
-    wchar_t* buf = nullptr;
-    DWORD n = FormatMessageW(
-        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-        nullptr, code, 0, (LPWSTR)&buf, 0, nullptr);
-    std::wstring out;
-    if (n && buf) {
-        out.assign(buf, n);
-        while (!out.empty() && (out.back() == L'\r' || out.back() == L'\n')) out.pop_back();
-    } else {
-        out = L"error " + std::to_wstring(code);
-    }
-    if (buf) LocalFree(buf);
-    return out;
-}
-
-}  // namespace
+#include "text_util.h"
 
 bool ComputeFile(const std::wstring& path,
                  const std::vector<AlgoDef>& algos,
@@ -53,13 +33,13 @@ bool ComputeFile(const std::wstring& path,
                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                               OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
-        error = L"无法打开文件: " + FormatWinError(GetLastError());
+        error = L"无法打开文件: " + textutil::FormatWinError(GetLastError());
         return false;
     }
 
     LARGE_INTEGER size = {};
     if (!GetFileSizeEx(file, &size)) {
-        error = L"获取文件大小失败: " + FormatWinError(GetLastError());
+        error = L"获取文件大小失败: " + textutil::FormatWinError(GetLastError());
         CloseHandle(file);
         return false;
     }
@@ -79,7 +59,7 @@ bool ComputeFile(const std::wstring& path,
         if (!ReadFile(file, buffer.data(), (DWORD)buffer.size(), &got, nullptr)) {
             DWORD err = GetLastError();
             if (err != ERROR_HANDLE_EOF) {
-                error = L"读取文件失败: " + FormatWinError(err);
+                error = L"读取文件失败: " + textutil::FormatWinError(err);
                 CloseHandle(file);
                 return false;
             }
@@ -99,6 +79,7 @@ bool ComputeFile(const std::wstring& path,
 
         if (notifyHwnd) {
             int percent = total ? (int)(done * 100 / total) : 100;
+            if (percent > 100) percent = 100;
             if (percent != lastPercent) {
                 lastPercent = percent;
                 PostMessageW(notifyHwnd, kMsgProgress, (WPARAM)percent, (LPARAM)generation);

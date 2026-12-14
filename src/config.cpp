@@ -85,13 +85,8 @@ Config LoadConfig(const std::wstring& iniPath) {
     COLORREF accentColor = cfg.accent;
     if (ParseColor(accent, &accentColor)) cfg.accent = accentColor;
 
-    wchar_t density[16] = {};
-    GetPrivateProfileStringW(L"ui", L"density", L"normal", density, 16, ini);
-    cfg.densityCompact = _wcsicmp(density, L"compact") == 0;
-
     cfg.minimizeToTray = GetPrivateProfileIntW(L"ui", L"minimize_to_tray", 1, ini) != 0;
     cfg.fadeIn = GetPrivateProfileIntW(L"ui", L"fade", 1, ini) != 0;
-    cfg.mica = GetPrivateProfileIntW(L"ui", L"mica", 1, ini) != 0;
 
     int undoSeconds = GetPrivateProfileIntW(L"ui", L"undo_seconds", 5, ini);
     if (undoSeconds < 2) undoSeconds = 2;
@@ -107,6 +102,13 @@ Config LoadConfig(const std::wstring& iniPath) {
     if (sliverH < 60) sliverH = 60;
     if (sliverH > 240) sliverH = 240;
     cfg.sliverH = sliverH;
+
+    cfg.edgeCollapsed = GetPrivateProfileIntW(L"ui", L"edge", 0, ini) != 0;
+    wchar_t edgeSide[16] = {};
+    GetPrivateProfileStringW(L"ui", L"edge_side", L"right", edgeSide, 16, ini);
+    if (_wcsicmp(edgeSide, L"left") == 0) cfg.edgeSide = 1;
+    else if (_wcsicmp(edgeSide, L"right") == 0) cfg.edgeSide = 2;
+    else cfg.edgeSide = 0;
 
     wchar_t xbuf[16] = {};
     wchar_t ybuf[16] = {};
@@ -128,20 +130,20 @@ void WriteDefaultConfigIfMissing(const std::wstring& iniPath) {
         "; width / buffer_kb are in pixels at 96 DPI / KB\r\n"
         "; list = comma separated algorithm names, order defines UI row order\r\n"
         "; supported: xxh xxh_32 xxh_64 xxh3 xxh3_64 xxh3_128 md5 sha1 sha256 sha384 sha512 sm3\r\n"
-        "; theme = auto | dark | light; density = normal | compact; accent = #RRGGBB\r\n"
+        "; theme = auto | dark | light; accent = #RRGGBB\r\n"
         "[ui]\r\n"
         "topmost=1\r\n"
         "width=420\r\n"
         "buffer_kb=4096\r\n"
         "theme=auto\r\n"
         "accent=#5E9BD8\r\n"
-        "density=normal\r\n"
         "minimize_to_tray=1\r\n"
         "fade=1\r\n"
-        "mica=1\r\n"
         "undo_seconds=5\r\n"
         "sliver_w=8\r\n"
         "sliver_h=80\r\n"
+        "edge=0\r\n"
+        "edge_side=right\r\n"
         "\r\n"
         "[hash]\r\n"
         "list=xxh,xxh3,md5,sha1\r\n";

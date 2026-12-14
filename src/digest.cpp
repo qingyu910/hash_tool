@@ -5,6 +5,8 @@
 
 #include <cstring>
 
+#include "text_util.h"
+
 namespace {
 
 using u8 = uint8_t;
@@ -76,7 +78,7 @@ const u32 kSm3IV[8] = {
     0xa96f30bcu, 0x163138aau, 0xe38dee4du, 0xb0fb0e4eu,
 };
 
-u32 Rotl32(u32 x, int n) { return (x << n) | (x >> (32 - n)); }
+u32 Rotl32(u32 x, int n) { return (x << n) | (x >> ((32 - n) & 31)); }
 u32 Rotr32(u32 x, int n) { return (x >> n) | (x << (32 - n)); }
 u64 Rotr64(u64 x, int n) { return (x >> n) | (x << (64 - n)); }
 
@@ -115,17 +117,6 @@ void StoreBE64(u8* p, u64 v) {
     }
 }
 
-std::wstring HexBytes(const u8* data, size_t len) {
-    static const wchar_t kHex[] = L"0123456789abcdef";
-    std::wstring out;
-    out.reserve(len * 2);
-    for (size_t i = 0; i < len; ++i) {
-        out.push_back(kHex[data[i] >> 4]);
-        out.push_back(kHex[data[i] & 0xF]);
-    }
-    return out;
-}
-
 class Md5Hasher final : public Hasher {
 public:
     Md5Hasher() {
@@ -162,7 +153,7 @@ public:
         Update(pad, padLen + 8);
         u8 out[16];
         for (int i = 0; i < 4; ++i) StoreLE32(out + i * 4, state_[i]);
-        outHex = HexBytes(out, sizeof(out));
+        outHex = textutil::HexBytes(out, sizeof(out));
         return true;
     }
 
@@ -260,7 +251,7 @@ public:
         Update(pad, padLen + 8);
         u8 out[20];
         for (int i = 0; i < 5; ++i) StoreBE32(out + i * 4, state_[i]);
-        outHex = HexBytes(out, sizeof(out));
+        outHex = textutil::HexBytes(out, sizeof(out));
         return true;
     }
 
@@ -496,7 +487,7 @@ public:
         Update(pad, padLen + 8);
         u8 out[32];
         for (int i = 0; i < 8; ++i) StoreBE32(out + i * 4, state_[i]);
-        outHex = HexBytes(out, sizeof(out));
+        outHex = textutil::HexBytes(out, sizeof(out));
         return true;
     }
 
@@ -579,7 +570,7 @@ public:
         Update(pad, padLen + 16);
         u8 out[64];
         for (int i = 0; i < 8; ++i) StoreBE64(out + i * 8, state_[i]);
-        outHex = HexBytes(out, is384_ ? 48 : 64);
+        outHex = textutil::HexBytes(out, is384_ ? 48 : 64);
         return true;
     }
 
@@ -660,7 +651,7 @@ public:
         Update(pad, padLen + 8);
         u8 out[32];
         for (int i = 0; i < 8; ++i) StoreBE32(out + i * 4, state_[i]);
-        outHex = HexBytes(out, sizeof(out));
+        outHex = textutil::HexBytes(out, sizeof(out));
         return true;
     }
 
